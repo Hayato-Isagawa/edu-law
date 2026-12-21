@@ -43,7 +43,7 @@
     "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "^1.65.2",
     "oxfmt": "^0.81.0",
-    "oxlint": "^1.95.0",
+    "oxlint": "^1.97.0",
     "pagefind": "^1.6.0",
     "rehype-external-links": "^3.0.0",
     "satori": "^0.64.3",
