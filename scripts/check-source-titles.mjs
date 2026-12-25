@@ -4,7 +4,7 @@
 // 法令 md 本文、トップの Highlights(`src/pages/index.astro`)、場面データと更新履歴(`src/data/*.ts`)。
 // どれか 1 箇所だけ直すと静かにずれ、`astro check` も e2e も週次 link-check も通って本番に出る。
 // 2026-08-25 の #190 / #191(出典節)と 2026-08-26 の #194(出典節の外・drift 11 件)が実例。
-// 事故の経緯と設計判断は CLAUDE.md「書名一致ガード」。
+// 検査に掛からない形は docs/test-gates.md「書名の照合」。
 //
 // **書名の同定は「発行元名プレフィックス」で行う。** `発行元『書名』` / `発行元「書名」` の形
 // (外側括弧の直前が `src/data/publishers.ts` の `PUBLISHER_LABELS` の値)だけを書名として照合する。
