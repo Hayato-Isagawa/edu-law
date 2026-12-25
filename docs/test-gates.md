@@ -41,8 +41,8 @@ CI は緑のままなので、レビューで diff を見て見つける。
 - `test:hooks` / `check:tokens` / `Type check` のステップを消しても、赤にならない。`Build` は、ステップだけを消すと link-check のテストが赤になるが、直後のコメントの語に当たる偶然で、コメントごと消すと赤にならない
 - `test:hooks` / `check:tokens` / `check` / `build` / `test:e2e` の npm script は固定していない。` || true` を足しても赤にならない。`e2e.yml` の `npx playwright test` に足しても同じ
 - `continue-on-error` を足されたことを、`test:hooks` / `check:tokens` / `Type check` / `Build` では誰も見ていない。`test:content` では `test:content` 自身しか見ていないので、足すと job は緑のまま、この口だけが効かなくなる
-- `build.yml` のどのステップも、`shell:` を差し替えて何も走らない形にできる。job に `continue-on-error`・`if: false`・`defaults.run.shell` を足す形も、見ている口が無い
-- 判定器の中身を見る検査は無い。`fail` を見る行を消す・何も調べずに終わる形にすると、下限も定数も触らずに 3 つの口が効かなくなる
+- `build.yml` の `run:` のステップは、どれも `shell:` を差し替えて何も走らない形にできる。job に `continue-on-error`・`if: false`・`defaults.run.shell` を足す形も、見ている口が無い
+- 判定器の中身を見る検査は無い。何も調べずに終わる形にすると、下限も定数も触らずに 3 つの口が効かなくなる
 - `test:hooks` にテストを足して下限を上げ忘れると、その分だけ後から静かに減らせる
 - 相互固定で塞げるのは、下限か定数の片方だけを下げる形まで。テストを減らして下限を下げ、相手側の定数も下げれば通る(中身を 0 バイトかコメントだけにすると `Lint (oxlint)` が赤にするが、`export {};` の 1 行を残せば通る)。どの手も、ガード本体への編集として diff に出る
 - 両方の口のテストを同時に `export {};` だけにして下限を 1 に下げると、見張りも一緒に消える。互いを同じリポの同じ層で見ているので、リポの内側からは塞げない

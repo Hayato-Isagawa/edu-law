@@ -61,7 +61,7 @@ npm run vrt      # ビジュアルリグレッションテスト(現 dist を撮
 
 **このサイトでは URL と識別子そのものが商品**なのに、別の実在するページを指す誤りは、既存の検査では見つからない。e-Gov の法令 ID は 1 文字違えば別の実在法令を指し、それでも link-check は 200 を受け取り、`astro check` も E2E も通る。`lastVerified` が黙って進めば、stale-check は未確認のページを確認済みと扱う。
 
-- `.claude/hooks/` のガードが見るのは、法令(`src/content/laws/*.md`)の frontmatter の `title`・`order`・`eGovUrl`・`url`・`lastVerified`・`publishedAt`・`retrievedAt` と、法令とページ(`src/pages/**/*.astro`)にある URL・法令 ID(自サイトと schema.org の URL は除く)。Edit・Write では、値の変化を見つけると確認を出す(ブロックではない)。Bash では、書き換えの形のコマンドに事前の確認を出し、走った後に値の変化を知らせる(取り消しはしない)。`run_in_background` の Bash では、事後の照合が効かない
+- `.claude/hooks/` のガードが見るのは、法令(`src/content/laws/*.md`)の frontmatter の `title`・`order`・`eGovUrl`・`url`・`lastVerified`・`publishedAt`・`retrievedAt` と、法令とページ(`src/pages/**/*.astro`)にある URL・法令 ID(`edu-evidence.org` と `schema.org` の URL は、サブドメインも含めて除く)。Edit・Write では、値の変化を見つけると確認を出す(ブロックではない)。Bash では、書き換えの形のコマンドに事前の確認を出し、走った後に値の変化を知らせる(取り消しはしない)。`run_in_background` の Bash では、事後の照合が効かない
 - **確認が出なくても、値が変わっていない証拠にはならない。** 本文の取得日と、出典節・`summary` の書名は見ない。Edit では、変更前後の文字列にキー名か、URL・ID の全体が入っていないと見つけられないことがある(`lastVerified` の日付だけ、ID の末尾だけの置き換え)。Bash で取りこぼす形は `bash-frontmatter-guard.cjs` の冒頭にある
 - `lastVerified` を動かしてよい条件と棚卸しの手順は [`docs/freshness-audit.md`](docs/freshness-audit.md)
 
