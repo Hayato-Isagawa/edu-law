@@ -59,7 +59,7 @@ npm run vrt      # ビジュアルリグレッションテスト(現 dist を撮
 
 ## 法令・ガイドの値
 
-**このサイトでは URL と識別子そのものが商品**なのに、別の実在するページを指す誤りは、既存の検査では見つからない。e-Gov の法令 ID は 1 文字違えば別の実在法令を指し、それでも link-check は 200 を受け取り、`astro check` も E2E も通る。`lastVerified` が黙って進めば、stale-check は未確認のページを確認済みと扱う。
+**このサイトでは URL と識別子そのものが商品**なのに、別の実在するページを指す誤りは、既存の検査では見つからない。e-Gov の法令 ID は 1 文字違うだけで別の実在法令を指すことがあり、それでも link-check は 200 を受け取り、`astro check` も E2E も通る。`lastVerified` が黙って進めば、stale-check は未確認のページを確認済みと扱う。
 
 - `.claude/hooks/` のガードが見るのは、法令(`src/content/laws/*.md`)の frontmatter の `title`・`order`・`eGovUrl`・`url`・`lastVerified`・`publishedAt`・`retrievedAt` と、法令とページ(`src/pages/**/*.astro`)にある URL・法令 ID(`edu-evidence.org` と `schema.org` の URL は、サブドメインも含めて除く)。Edit・Write では、値の変化を見つけると確認を出す(ブロックではない)。Bash では、書き換えの形のコマンドに事前の確認を出し、走った後に値の変化を知らせる(取り消しはしない)。`run_in_background` の Bash では、事後の照合が効かない
 - **確認が出なくても、値が変わっていない証拠にはならない。** 本文の取得日と、出典節・`summary` の書名は見ない。Edit では、変更前後の文字列にキー名か、URL・ID の全体が入っていないと見つけられないことがある(`lastVerified` の日付だけ、ID の末尾だけの置き換え)。Bash で取りこぼす形は `bash-frontmatter-guard.cjs` の冒頭にある
@@ -67,7 +67,7 @@ npm run vrt      # ビジュアルリグレッションテスト(現 dist を撮
 
 ### 公式解説の書名(`check:sources`)
 
-- 書名の正本は frontmatter の `officialExplanations[].title`。本文末尾の `## 出典` 節・frontmatter の `summary`・法令 md の本文・トップの Highlights(`src/pages/index.astro`)・`src/data/*.ts` ほか `src/` 全体にも、独立して写されている。**書名を変えたら写しも全部直す。** `check:sources` が緑でも、そろった証拠にはならない(発行元名を括弧の直前に置かない写しは、出典節の外では見ない)
+- 書名の正本は frontmatter の `officialExplanations[].title`。本文末尾の `## 出典` 節・frontmatter の `summary`・法令 md の本文・トップの Highlights(`src/pages/index.astro`)・`src/data/*.ts` ほか `src/` 全体にも、独立して写されている。**書名を変えたら写しも全部直す。** `check:sources` が緑でも、そろった証拠にはならない(出典節と Highlights の外では、発行元名を括弧の直前に置かない写しを見ない)
 - Highlights の代表解説を変えるときは、`officialExplanations` の並び順を先に変える(トップの配列を直接書き換えない。ADR 0009・0026)
 - `check:sources` が照合する引用(出典節では全部、ほかでは発行元名を括弧の直前に隙間なく置いたもの)で、`officialExplanations` に載せない名前には、引用と同じ範囲に `body-only:` マークを置く。照合しない引用に置いたマークは赤になる。例外の一覧を別ファイルに作らない。書き方は [`CONTRIBUTING.md`](CONTRIBUTING.md) の「開発環境」
 
@@ -79,7 +79,7 @@ npm run vrt      # ビジュアルリグレッションテスト(現 dist を撮
 
 `.github/workflows/vrt.yml` が main と PR を両方ビルドし、同じ環境で撮り比べる(ADR 0023・0027・0034)。ADR 0023 に載る設定値・対象 URL・ポートは導入時のもので、現行の値は `playwright.vrt.config.ts` と `vrt/targets.mjs` にある。ベースラインの PNG はコミットしない。
 
-- **`vrt.yml` の `paths` に当たる PR でしか走らない。** `src/content/` や `src/data/` だけの変更では起動しない。限定起動なので required check に含めない(含めると、起動しなかった PR が塞がる)。赤でもマージは止まらず、マージ可否は編集者が判断する。非 major の依存の更新は、多くが VRT の結果が出る前に自動でマージされる
+- **`vrt.yml` が自動で走るのは、`paths` に当たる PR だけ。** `src/content/` や `src/data/` だけの変更では起動しない。限定起動なので required check に含めない(含めると、起動しなかった PR が塞がる)。赤でもマージは止まらず、マージ可否は編集者が判断する。非 major の依存の更新は、多くが VRT の結果が出る前に自動でマージされる
 - `paths` の一覧をほかの文書に写さない。除外の否定パターンは、打ち消す相手の肯定パターンより後ろに置く(最後に当たったパターンで決まる)
 - ピクセルの一致は VRT、コントラストは `e2e/a11y.spec.ts` が見る。片方が捕まえたものを、もう片方が捕まえるとは限らない
 - テンプレートを足したら、`vrt/targets.mjs` に代表 URL を 1 行足す。`/changelog` は入れない(理由は同ファイルの冒頭)
