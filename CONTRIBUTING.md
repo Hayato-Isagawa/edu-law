@@ -122,7 +122,8 @@ Highlights(`src/pages/index.astro`)・`src/data/*.ts` にも独立して写さ�
   発行元名をこの形で添えてください — `文部科学省は『…』` のように助詞を挟むと検査に入りません
 - **Highlights** は各法令の `officialExplanations[0]` と完全一致であることを見ます。代表解説を
   変えたいときは、トップの配列ではなく `officialExplanations` の並び順を先に変えてください
-- `officialExplanations` に載せない名前(本文限りの資料など)は `body-only:` マークで明示します。
+- 上の照合の対象になる引用で、`officialExplanations` に載せない名前(本文限りの資料など)は
+  `body-only:` マークで明示します。対象にならない引用に付けたマークは CI が赤くなります。
   md 本文は `<!-- body-only: 書名 -->`、YAML は行末に `# body-only: 書名`、JS / TS と `.astro` の
   frontmatter は `// body-only: 書名` です。**マークはその引用と同じ範囲に置いてください**
   (法令 md は 出典節 / `summary` 行 / 本文 が別々の範囲、`src/` 側はファイル単位)

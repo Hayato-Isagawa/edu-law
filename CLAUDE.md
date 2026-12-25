@@ -23,7 +23,7 @@ npm ci
 npm run prepare   # Git フックを有効化(clone ごとに 1 回。.npmrc の ignore-scripts=true で npm ci は prepare を走らせない)
 ```
 
-**Node の版(`.tool-versions`・`packageManager`・`NODE_VERSION`)を変えるときは、先に [`docs/node-upgrade.md`](docs/node-upgrade.md) を読み、その順で進める。** `.tool-versions` を上げても、Cloudflare のビルドの版は変わらない。順を誤ると本番のビルドが落ちうる。手順の途中に、手で `main` に入れてはいけない期間がある(範囲は同文書)。
+**Node の版(`.tool-versions`・`packageManager`・`NODE_VERSION`)か Workers Builds のビルド変数を変えるときと、Worker Previews に切り替えるときは、先に [`docs/node-upgrade.md`](docs/node-upgrade.md) を読む。版を上げるときは、その順で進める。** `.tool-versions` を上げても、Cloudflare のビルドの版は変わらない。順を誤ると本番のビルドが落ちうる。手順の途中に、手で `main` に入れてはいけない期間がある(範囲は同文書)。
 
 ## ビルド・テスト
 
@@ -50,7 +50,7 @@ npm run vrt      # ビジュアルリグレッションテスト(現 dist を撮
 - workflow には、壊れても job が緑のまま、通知・purge・検査だけが消えるものがある。変える前に、対応する `scripts/__tests__/*.test.mjs` の冒頭と該当箇所のコメントを読む
 - workflow の `run:` を取り出して走らせるテストに、数値や条件を書き写さない(例外は各テストのコメントにある)
 - `ci-summary.yml` は workflow 全体をテストが固定している。`run:` を変えるときは `scripts/__tests__/fixtures/ci-summary/notify-run.sh` もコピーで直し(手で書き写さない)、それ以外を変えるときはテストの期待値を直す
-- **テストを足したら下限も上げる。** `test:workflows` と `test:content` は、`package.json` の下限と、相手側の口のテストにある定数の両方を直す。`test:hooks` の下限には対になる定数が無く、上げ忘れても赤にならない
+- **テストを足したら下限も上げる。** `test:workflows` と `test:content` は、`package.json` の下限と、相手側の口のテストにある定数の両方を直す。新しいファイルに足すときは、相手側の口にあるファイル一覧と、テストを数える対象も直す(場所は [`docs/test-gates.md`](docs/test-gates.md)。数える対象に足さないと、下限を上げ忘れても赤にならない)。`test:hooks` の下限には対になる定数が無く、上げ忘れても赤にならない
 - `test:workflows` と `test:content` のテストは、ループで登録せず、行頭の `test(` で 1 件ずつ書く。ループで足した分は下限の検査に数えられず、赤にもならない
 - **配線の検査は、守る対象と違う口に置く。** 同じ口に置くと、ステップごと消されたときに検査も走らない。VRT の撮影を見張る検査も `vrt/` の中に置かない(VRT が走ったときしか働かない)
 - workflow の YAML のマージキー・トリガー・読みが食い違いうる書き方の判定は `scripts/__tests__/workflow-yaml.mjs` にある。各テストは写しを持たずに import する
@@ -61,14 +61,15 @@ npm run vrt      # ビジュアルリグレッションテスト(現 dist を撮
 
 **このサイトでは URL と識別子そのものが商品**なのに、別の実在するページを指す誤りは、既存の検査では見つからない。e-Gov の法令 ID は 1 文字違えば別の実在法令を指し、それでも link-check は 200 を受け取り、`astro check` も E2E も通る。`lastVerified` が黙って進めば、stale-check は未確認のページを確認済みと扱う。
 
-- 法令(`src/content/laws/*.md`)の法令名・書名・並び・URL・法令 ID・日付と、ページ(`src/pages/**/*.astro`)の URL・法令 ID を書き換えると、`.claude/hooks/` のガードが確認を出す(ブロックではない)。Bash での書き換えも見るが、`run_in_background` の Bash では事後の照合が効かない。取りこぼす形は `bash-frontmatter-guard.cjs` の冒頭にある
+- `.claude/hooks/` のガードが見るのは、法令(`src/content/laws/*.md`)の frontmatter の `title`・`order`・`eGovUrl`・`url`・`lastVerified`・`publishedAt`・`retrievedAt` と、法令とページ(`src/pages/**/*.astro`)にある URL・法令 ID(自サイトと schema.org の URL は除く)。Edit・Write では、値の変化を見つけると確認を出す(ブロックではない)。Bash では、書き換えの形のコマンドに事前の確認を出し、走った後に値の変化を知らせる(取り消しはしない)。`run_in_background` の Bash では、事後の照合が効かない
+- **確認が出なくても、値が変わっていない証拠にはならない。** 本文の取得日と、出典節・`summary` の書名は見ない。Edit では、変更前後の文字列にキー名か、URL・ID の全体が入っていないと見つけられないことがある(`lastVerified` の日付だけ、ID の末尾だけの置き換え)。Bash で取りこぼす形は `bash-frontmatter-guard.cjs` の冒頭にある
 - `lastVerified` を動かしてよい条件と棚卸しの手順は [`docs/freshness-audit.md`](docs/freshness-audit.md)
 
 ### 公式解説の書名(`check:sources`)
 
 - 書名の正本は frontmatter の `officialExplanations[].title`。本文末尾の `## 出典` 節・frontmatter の `summary`・法令 md の本文・トップの Highlights(`src/pages/index.astro`)・`src/data/*.ts` ほか `src/` 全体にも、独立して写されている。**書名を変えたら写しも全部直す。** `check:sources` が緑でも、そろった証拠にはならない(発行元名を括弧の直前に置かない写しは、出典節の外では見ない)
 - Highlights の代表解説を変えるときは、`officialExplanations` の並び順を先に変える(トップの配列を直接書き換えない。ADR 0009・0026)
-- `officialExplanations` に載せない名前は、引用と同じ範囲に `body-only:` マークを置く。例外の一覧を別ファイルに作らない。書き方は [`CONTRIBUTING.md`](CONTRIBUTING.md) の「開発環境」
+- `check:sources` が照合する引用(出典節では全部、ほかでは発行元名を括弧の直前に隙間なく置いたもの)で、`officialExplanations` に載せない名前には、引用と同じ範囲に `body-only:` マークを置く。照合しない引用に置いたマークは赤になる。例外の一覧を別ファイルに作らない。書き方は [`CONTRIBUTING.md`](CONTRIBUTING.md) の「開発環境」
 
 ## 対象法令 — 12 法令
 
