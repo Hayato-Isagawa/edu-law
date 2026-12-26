@@ -52,6 +52,18 @@ export const changelogEntries: ChangelogEntry[] = [
           { label: "学校事故の補償と責任", href: "/guides/school-accident/" },
         ],
       },
+      {
+        type: "update",
+        text: "働き方改革、非正規の教員、妊娠・出産・育児との両立の 3 つのガイドを、いまの制度と資料に合わせて改めました。勤務時間の上限の指針は令和8年4月から適用されている版へ、部分休業は令和7年10月施行の改正の通知へ案内し、総務省の事務処理マニュアルは最新の版が載る公式ページへのリンクに変えました",
+        links: [
+          { label: "働き方改革", href: "/guides/work-style-reform/" },
+          { label: "非正規の教員", href: "/guides/non-regular-teachers/" },
+          {
+            label: "妊娠・出産・育児との両立",
+            href: "/guides/childcare-work-balance/",
+          },
+        ],
+      },
     ],
   },
   {
