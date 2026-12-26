@@ -29,6 +29,25 @@ export const typeLabel: Record<ChangeType, { label: string; color: string }> = {
 
 export const changelogEntries: ChangelogEntry[] = [
   {
+    date: "2026-12-26",
+    items: [
+      {
+        type: "update",
+        text: "こども性暴力防止法のガイドを施行後の内容に改め、関連システムが稼働するまでの代替方策と、当面適用されるガイドラインへの案内を加えました。懲戒・分限処分のガイドでは、文部科学省と総務省の調査へのリンクを令和7年度版に改めました",
+        links: [
+          {
+            label: "こども性暴力防止法",
+            href: "/guides/child-sexual-violence-prevention/",
+          },
+          {
+            label: "懲戒・分限処分",
+            href: "/guides/disciplinary-disposition/",
+          },
+        ],
+      },
+    ],
+  },
+  {
     date: "2026-11-25",
     items: [
       {
