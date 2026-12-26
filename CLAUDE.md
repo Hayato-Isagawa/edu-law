@@ -35,6 +35,7 @@ npm run lint     # oxlint(correctness ルール。warning でも止める)
 npm run format   # oxfmt で整形(.ts/.js/.json 等。.astro / .md / .yml / .css / .html / wrangler.jsonc は対象外。ADR 0028)
 npm run format:check # oxfmt の差分検査
 npm run check    # Astro 型チェック
+npm run check:tokens # デザイントークンの規約
 npm run check:sources # 公式解説の書名が正本と 5 つの写し先で一致しているか
 npm run test:hooks # .claude/hooks/ の回帰テスト(下限つき)
 npm run test:content # check:sources の回帰テスト(下限つき)
