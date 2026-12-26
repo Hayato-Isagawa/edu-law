@@ -45,6 +45,13 @@ export const changelogEntries: ChangelogEntry[] = [
           },
         ],
       },
+      {
+        type: "fix",
+        text: "学校事故のガイドから、日本スポーツ振興センターの災害共済給付の制度案内と給付対象範囲のページに辿り着けなくなっていた問題を修正しました。給付金額のページへのリンクも加えました",
+        links: [
+          { label: "学校事故の補償と責任", href: "/guides/school-accident/" },
+        ],
+      },
     ],
   },
   {
