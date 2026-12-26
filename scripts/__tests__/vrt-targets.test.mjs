@@ -120,8 +120,8 @@ function listPageTemplates(dir) {
 const templates = listPageTemplates(path.join(ROOT, "src/pages"));
 
 test("撮影対象が 20 件ある", () => {
-  // 下限(>=)ではなく固定。増やしたときにも赤にすることで、`CLAUDE.md` に書いた
-  // 代表 URL 数と撮影件数を一緒に直す機会を作る(実際に 2 世代ぶん古いまま残っていた)。
+  // 下限(>=)ではなく固定。増やしたときにも赤にすることで、コメントに書いた
+  // 撮影件数を一緒に直す機会を作る(件数を写した文書が、実際に 2 世代ぶん古いまま残っていた)。
   assert.equal(targets.length, 20);
 });
 

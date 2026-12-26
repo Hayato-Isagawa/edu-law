@@ -77,6 +77,8 @@ docs/
 ├── BRAND.md            # 5 サイト共通ブランドガイド(姉妹サイトとミラー)
 ├── context-management.md
 ├── freshness-audit.md  # 鮮度管理 3 層(lychee / stale-check / 棚卸し手順)
+├── node-upgrade.md     # Node.js の版の上げ方
+├── test-gates.md       # テストの下限の決め方と、CI で止まらない形
 ├── decisions/          # ADR(意思決定記録)
 └── security/           # セキュリティ関連ドキュメント
 
