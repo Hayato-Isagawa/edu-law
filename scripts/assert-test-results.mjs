@@ -12,6 +12,7 @@
 //
 // そこで実行結果そのものを検査する。TAP の集計行を読み、
 // pass が下限を割るか、skip / todo が 1 件でもあれば落とす。
+// 時間切れのテストは `# fail` に入らず `# cancelled` に入るので、別に見る。
 //
 // 使い方: node scripts/assert-test-results.mjs <min-pass> "<glob>"
 
@@ -58,16 +59,19 @@ function main() {
 
   const pass = count("pass");
   const fail = count("fail");
+  const cancelled = count("cancelled");
   const skipped = count("skipped");
   const todo = count("todo");
 
-  if (pass === null || fail === null) {
+  if (pass === null || fail === null || cancelled === null) {
     console.error("[assert-test-results] TAP の集計行を読めませんでした。");
     return 1;
   }
 
   const problems = [];
   if (fail > 0) problems.push(`${fail} 件が失敗`);
+  if (cancelled > 0)
+    problems.push(`${cancelled} 件が時間切れなどで打ち切られた`);
   if (pass < minPass)
     problems.push(`pass ${pass} 件が下限 ${minPass} を下回る`);
   if (skipped) problems.push(`${skipped} 件が skip されている`);
