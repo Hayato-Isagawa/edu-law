@@ -9,14 +9,14 @@
  *
  * 網は 2 枚:
  *   - PreToolUse: コマンド文字列が書き換えの形なら ask(補助。取りこぼしも誤検知もある)
- *   - PreToolUse で全 worktree の保護値を控え、PostToolUse / PostToolUseFailure で
+ *   - PreToolUse で全 worktree の対象ファイルの本文を控え、PostToolUse / PostToolUseFailure で
  *     比べて、変化を Claude(additionalContext)とユーザー(systemMessage)へ出す(本命)
  *
  * `~` 起点のセッションではこのリポの settings.json が読まれない。その経路では、ユーザー環境の
  * グローバルなディスパッチャがこのファイルを呼ぶ。require を組み込みに限っているのは、
  * ディスパッチャの sha256 ピンが実行する 1 ファイルしか照合しないため。
  *
- * 既知の限界:
+ * 既知の限界(値の読み方の限界は pre-edit-frontmatter-immutable.cjs の冒頭と同じ):
  *   - Post が発火しない経路(権限拒否。ユーザーによる中断では PostToolUse は発火しない)では
  *     照合しない
  *   - Post が書き換えの完了前に走る経路(run_in_background・タイムアウトによる自動
@@ -30,6 +30,8 @@
  *   - 同じ Bash でこのガードが二重に走る(このリポの配線とユーザー環境のディスパッチャ)と、
  *     変化は Post ごとに 2 回出る。Pre だけが二重に走ると控えと印が残り、1 日より古くなると
  *     次の Pre が消す
+ *   - 控えの形が違う版(値を控えていた 2026-12 までの版)とは、互いに照合しない。版をまたいだ
+ *     Bash では「照合していない」と警告する
  *   - 何が起きても exit 0。ディスパッチャ経由では exit 2 が全 Bash の停止になるため、
  *     失敗は systemMessage の警告で知らせる
  */
@@ -58,6 +60,10 @@ const URL_RE = /\bhttps?:\/\/[^\s)>"']+/gi;
 const EGOV_ID_RE = /\b\d{3}[A-Z][A-Z0-9]{6,}\b/g;
 const BOILERPLATE_URL_RE =
   /^https?:\/\/(?:[a-z0-9-]+\.)*(?:edu-evidence\.org|schema\.org)(?:[/:?#]|$)/i;
+const TEMPLATE_URL_RE = /`\$\{([A-Za-z_$][\w$]*)\}([/?#][^\s)>"'`]*)/g;
+const STRING_CONST_RE =
+  /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*["'`]([^\n"'`]*)["'`]\s*;/g;
+const SITE_PATH_RE = /^\/[^/\\]/;
 
 function extractFrontmatter(s) {
   if (!s) return null;
@@ -76,19 +82,75 @@ function valueAfterColon(rest) {
   return rest.slice(i, j);
 }
 
+function continuationLines(fm, from, column) {
+  const lines = [];
+  const re = /\r?\n([ \t]*)(.*)/y;
+  re.lastIndex = from;
+  for (let m = re.exec(fm); m; m = re.exec(fm)) {
+    if (m[2] === "") continue;
+    if (m[1].length <= column) break;
+    lines.push(valueAfterColon(m[2]));
+  }
+  return lines;
+}
+
+function scalarValue(raw) {
+  const oneLine = (v) => v.replaceAll("\n", " ");
+  const text = raw.replace(/^(?:#.*\n)+/, "");
+  if (/^[!&]/.test(text)) return oneLine(text);
+  if (/^[|>]/.test(text)) return oneLine(text.replace(/^(\S+)[ \t]+#.*/, "$1"));
+  const quoted = text.match(/^(?:"(?:[^"\\]|\\[^])*"|'(?:[^']|'')*')/)?.[0];
+  if (quoted && /^(?:\s*$|\s+#)/.test(text.slice(quoted.length)))
+    return oneLine(quoted.slice(1, -1));
+  if (/^["']/.test(text)) return oneLine(text);
+  return text
+    .split("\n")
+    .filter((line) => !line.startsWith("#"))
+    .map((line) => {
+      const comment = line.search(/[ \t]#/);
+      return comment < 0 ? line : valueAfterColon(line.slice(0, comment));
+    })
+    .join(" ");
+}
+
+function templateUrls(chunk) {
+  const uses = (name) => chunk.split(`\${${name}}`).length - 1;
+  const names = new Map();
+  for (const [name] of chunk.matchAll(/[A-Za-z_$][\w$]*/g))
+    names.set(name, (names.get(name) ?? 0) + 1);
+  const consts = new Map();
+  for (const [, name, value] of chunk.matchAll(STRING_CONST_RE))
+    if (names.get(name) - uses(name) === 1) consts.set(name, value);
+  return [...chunk.matchAll(TEMPLATE_URL_RE)].flatMap(([, name, rest]) => {
+    const value = consts.get(name) ?? "";
+    if (SITE_PATH_RE.test(value)) return [];
+    return [(/^https?:[^$]*$/i.test(value) ? value : `\${${name}}`) + rest];
+  });
+}
+
 function captureProtectedFields(fm, chunk = fm, { keys = true } = {}) {
   if (!fm && !chunk) return new Map();
   const map = new Map();
   for (const key of keys ? PROTECTED_KEYS : []) {
-    const re = new RegExp(`^[ \\t]*(?:-[ \\t]*)?${key}:(.*)$`, "gm");
+    const re = new RegExp(
+      `^([ \\t]*(?:-[ \\t]*)?)(["']?)${key}\\2[ \\t]*:(.*)$`,
+      "gm"
+    );
     const values = [];
     for (const m of (fm || "").matchAll(re)) {
-      const v = valueAfterColon(m[1]);
-      if (v !== null) values.push(v.replace(/^["']|["']$/g, ""));
+      const first = valueAfterColon(m[3]);
+      const rest = continuationLines(fm, m.index + m[0].length, m[1].length);
+      const v = scalarValue(
+        [...(first === null ? [] : [first]), ...rest].join("\n")
+      );
+      if (v) values.push(v);
     }
     if (values.length) map.set(key, values);
   }
-  const urls = ((chunk || "").match(URL_RE) || [])
+  const urls = [
+    ...((chunk || "").match(URL_RE) || []),
+    ...templateUrls(chunk || ""),
+  ]
     .map((x) => x.trim())
     .filter((u) => !BOILERPLATE_URL_RE.test(u));
   if (urls.length) map.set("__urls__", urls.sort());
@@ -332,7 +394,7 @@ function preAskReason(command) {
   ].join("\n");
 }
 
-// --- 事後照合: Pre で保護キーを控え、Post / PostToolUseFailure で比べる --------
+// --- 事後照合: Pre で対象ファイルの本文を控え、Post / PostToolUseFailure で比べる --------
 //
 // 書き方(sed / python / スクリプト経由)に依存しない本命の網。事後なので取り消しは
 // しない。書き換えを Claude とユーザーの両方に知らせる。
@@ -396,13 +458,21 @@ const readText = (abs) => {
 };
 
 /**
- * 全 worktree の保護値。キーは絶対パス、値は { key: [values] }。窓の取り方は Edit 側の
- * Write 判定と同じ: 法令は frontmatter(無ければ全文)から保護キー、全文から URL と法令 ID。
- * ページは保護キーを見ず、全文から URL と法令 ID。
+ * 全 worktree の対象ファイルの本文。値でなく本文を控えるのは、照合する Post が、自分の抽出で
+ * 前と後の両方を読めるようにするため。値を控えると、Pre と Post で抽出の違う版が走ったとき
+ * (片方の checkout だけが古い・Bash がガード自身を更新した)に、変わっていない値が変わったと出る。
+ * 同じ本文は 1 つだけ持つ(worktree はほとんどのファイルが同じ)。
  */
 function takeSnapshot(root) {
   const { roots, warning } = listWorktrees(root);
   const files = {};
+  const texts = new Map();
+  const add = (abs) => {
+    const text = readText(abs);
+    if (text === null) return;
+    if (!texts.has(text)) texts.set(text, texts.size);
+    files[abs] = texts.get(text);
+  };
   for (const wt of roots) {
     let laws = [];
     try {
@@ -410,43 +480,46 @@ function takeSnapshot(root) {
     } catch {
       // 消えた worktree・法令の無いブランチ
     }
-    for (const name of laws) {
-      if (!LAW_FILE_RE.test(name)) continue;
-      const abs = path.join(wt, LAWS_DIR, name);
-      const text = readText(abs);
-      if (text === null) continue;
-      files[abs] = Object.fromEntries(
-        captureProtectedFields(extractFrontmatter(text) ?? text, text)
-      );
-    }
-    for (const abs of listPages(path.join(wt, PAGES_DIR))) {
-      const text = readText(abs);
-      if (text === null) continue;
-      files[abs] = Object.fromEntries(
-        captureProtectedFields(text, text, { keys: false })
-      );
-    }
+    for (const name of laws)
+      if (LAW_FILE_RE.test(name)) add(path.join(wt, LAWS_DIR, name));
+    listPages(path.join(wt, PAGES_DIR)).forEach(add);
   }
-  return { snapshot: { worktrees: roots, files }, warning };
+  return {
+    snapshot: { worktrees: roots, files, texts: [...texts.keys()] },
+    warning,
+  };
+}
+
+/**
+ * 1 ファイルの保護値。窓の取り方は Edit 側の Write 判定と同じ: 法令は frontmatter
+ * (無ければ全文)から保護キー、全文から URL と法令 ID。ページは保護キーを見ない。
+ */
+function fieldsOf(abs, text) {
+  const keys = LAW_FILE_RE.test(abs);
+  const fm = keys ? extractFrontmatter(text) : null;
+  return captureProtectedFields(fm ?? text, text, { keys });
 }
 
 /** 変化の一覧。消えたファイルは値の変化ではないので数えない。既存 worktree の新規ファイルは数える */
 function diffSnapshots(before, after) {
   const changes = [];
-  for (const [abs, fields] of Object.entries(after.files)) {
-    let prev = before.files[abs];
-    if (!prev) {
+  for (const [abs, id] of Object.entries(after.files)) {
+    const text = after.texts[id];
+    const old = before.texts[before.files[abs]];
+    if (old === text) continue;
+    if (old === undefined) {
       // 帰属は最長一致で決める。メインは `.claude/worktrees/*` の接頭辞でもあるので、
       // 前方一致だけだと、Bash で作った worktree の全ファイルがメインの新規ファイルに化ける
       const owner = after.worktrees
         .filter((wt) => abs.startsWith(wt + path.sep))
         .sort((a, b) => b.length - a.length)[0];
       if (!owner || !before.worktrees.includes(owner)) continue;
-      prev = {};
     }
-    for (const key of new Set([...Object.keys(prev), ...Object.keys(fields)])) {
-      const b = prev[key] ?? [];
-      const a = fields[key] ?? [];
+    const prev = old === undefined ? new Map() : fieldsOf(abs, old);
+    const next = fieldsOf(abs, text);
+    for (const key of new Set([...prev.keys(), ...next.keys()])) {
+      const b = prev.get(key) ?? [];
+      const a = next.get(key) ?? [];
       if (JSON.stringify(b) !== JSON.stringify(a))
         changes.push({ file: abs, key, before: b, after: a });
     }
@@ -479,7 +552,7 @@ function snapshotPath(dir, input) {
   const session = String(input?.session_id ?? "");
   const toolUse = String(input?.tool_use_id ?? "");
   if (!ID_RE.test(session) || !ID_RE.test(toolUse)) return null;
-  return path.join(dir, `${session}-${toolUse}.json`);
+  return path.join(dir, `${session}-${toolUse}.text.json`);
 }
 
 function saveSnapshot(dir, input, root, now) {
@@ -584,10 +657,42 @@ function loadSnapshot(dir, input) {
   return JSON.parse(body);
 }
 
-const fmtValues = (arr) =>
-  arr.length
-    ? arr.map((v) => (v.length > 60 ? v.slice(0, 57) + "..." : v)).join(" | ")
-    : "∅";
+// 前後で違う値を、省略せずに出す(changedOnly は Edit 側の複製。理由と、変わっていない値が
+// 並ぶ場合も、向こうのコメントにある)
+function commonEnds(a, b) {
+  const shorter = Math.min(a.length, b.length);
+  let head = 0;
+  while (head < shorter && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < shorter - head && a.at(-1 - tail) === b.at(-1 - tail)) tail++;
+  return { head, tail };
+}
+
+function changedOnly({ key, before, after }) {
+  if (key === "__urls__" || key === "__egovIds__") {
+    const minus = (a, b) => {
+      const rest = [...b];
+      return a.filter((v) => {
+        const i = rest.indexOf(v);
+        if (i >= 0) rest.splice(i, 1);
+        return i < 0;
+      });
+    };
+    return { before: minus(before, after), after: minus(after, before) };
+  }
+  if (before.length === after.length)
+    return {
+      before: before.filter((v, i) => v !== after[i]),
+      after: after.filter((v, i) => v !== before[i]),
+    };
+  const { head, tail } = commonEnds(before, after);
+  return {
+    before: before.slice(head, before.length - tail),
+    after: after.slice(head, after.length - tail),
+  };
+}
+
+const fmtValues = (arr) => (arr.length ? arr.join(" | ") : "∅");
 
 function describeChanges(changes, root) {
   const shown = (file) => {
@@ -602,9 +707,10 @@ function describeChanges(changes, root) {
     "",
   ];
   for (const c of changes) {
+    const { before, after } = changedOnly(c);
     lines.push(`  ${shown(c.file)} ${c.key}:`);
-    lines.push(`    before: ${fmtValues(c.before)}`);
-    lines.push(`    after:  ${fmtValues(c.after)}`);
+    lines.push(`    before: ${fmtValues(before)}`);
+    lines.push(`    after:  ${fmtValues(after)}`);
   }
   lines.push(
     "",
@@ -759,10 +865,14 @@ module.exports = {
   URL_RE,
   EGOV_ID_RE,
   BOILERPLATE_URL_RE,
+  TEMPLATE_URL_RE,
+  STRING_CONST_RE,
+  SITE_PATH_RE,
   LAWS_DIR,
   PAGES_DIR,
   extractFrontmatter,
   captureProtectedFields,
+  changedOnly,
   looksLikeContentWrite,
   pagesInScope,
   takeSnapshot,

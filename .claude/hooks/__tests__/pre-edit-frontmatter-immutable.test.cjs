@@ -3,6 +3,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const {
   run,
@@ -17,10 +19,43 @@ const {
 
 const LAW_PATH = "src/content/laws/basic-act-on-education.md";
 
-const edit = (oldStr, newStr, filePath = LAW_PATH) =>
+// ガードはディスクの現物に編集を当てて比べるので、現物は一時フォルダに置く。
+const TMP = fs.realpathSync(
+  fs.mkdtempSync(path.join(os.tmpdir(), "law-edit-"))
+);
+test.after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+
+const place = (filePath, content) => {
+  const abs = path.join(TMP, filePath);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, content);
+  return abs;
+};
+
+const editOf = (file_path, old_string, new_string, extra = {}) =>
   JSON.stringify({
     tool_name: "Edit",
-    tool_input: { file_path: filePath, old_string: oldStr, new_string: newStr },
+    tool_input: { file_path, old_string, new_string, ...extra },
+  });
+
+// 断片だけを書くテスト用。断片を含む現物を置いてから、その断片の Edit を作る。
+// 法令の断片は、フェンス込みならそのまま、そうでなければ frontmatter の中に置く。
+const edit = (oldStr, newStr, filePath = LAW_PATH) => {
+  const bare = !oldStr || oldStr.startsWith("---\n") || filePath !== LAW_PATH;
+  const content = bare ? oldStr : `---\npublisher: mext\n${oldStr}\n---\n`;
+  return editOf(place(filePath, content), oldStr, newStr);
+};
+
+const multiEdit = (edits) =>
+  JSON.stringify({
+    tool_name: "MultiEdit",
+    tool_input: {
+      file_path: place(
+        LAW_PATH,
+        `---\n${edits.map((e) => e.old_string).join("\n")}\n---\n`
+      ),
+      edits,
+    },
   });
 
 const reasonOf = (out) => {
@@ -89,7 +124,7 @@ test("KEY_CASES: 期待キーが網羅されている", () => {
 for (const { key, before, after } of KEY_CASES) {
   test(`Edit: ${key} の変更で ask が出る`, () => {
     const reason = reasonOf(run(edit(before, after)));
-    // buildReason は `  <key>:` の形で出す。`url` が `urls (inspected chunk)`
+    // buildReason は `  <key>:` の形で出す。`url` が `urls (whole file)`
     // に巻き込まれて偽陽性にならないよう行頭アンカーで見る。
     assert.match(reason, new RegExp(`^  ${key}:$`, "m"));
   });
@@ -143,7 +178,7 @@ test("officialExplanations の url 差し替えで urls も報告される", () 
     ].join("\n") + "\n";
   const newS = oldS.replace("www.mext.go.jp/a.htm", "www.mhlw.go.jp/b.htm");
   const reason = reasonOf(run(edit(oldS, newS)));
-  assert.match(reason, /^  urls \(inspected chunk\):$/m);
+  assert.match(reason, /^  urls \(whole file\):$/m);
 });
 
 // 比較は 2 系統ある。__urls__ はソートした多重集合(集合が同じなら黙る)、
@@ -154,7 +189,7 @@ test("URL の並べ替え: url キーは発火し、__urls__ は差分を出さ�
   const newS = "  - url: https://a.go.jp/2\n  - url: https://a.go.jp/1";
   const reason = reasonOf(run(edit(oldS, newS)));
   assert.match(reason, /^  url:$/m);
-  assert.doesNotMatch(reason, /^  urls \(inspected chunk\):$/m);
+  assert.doesNotMatch(reason, /^  urls \(whole file\):$/m);
 });
 
 test("本文リンクの差し替えでも発火する(このサイトでは本文 URL も商品)", () => {
@@ -164,13 +199,11 @@ test("本文リンクの差し替えでも発火する(このサイトでは本�
       "詳細は[生徒指導提要](https://www.mext.go.jp/content/b.pdf)を参照。"
     )
   );
-  assert.match(reasonOf(out), /^  urls \(inspected chunk\):$/m);
+  assert.match(reasonOf(out), /^  urls \(whole file\):$/m);
 });
 
-// チャンクが `---` で始まると extractFrontmatter が閉じフェンス以降を捨てるため、
-// 検査窓を frontmatter に狭めると**ファイル先頭から書き直す形の Edit でだけ**
-// 本文リンクの監視が外れる。モデルが法令エントリを丸ごと書き直す場面がまさに
-// この形なので、いちばん守りたいときに外れることになる(2026-08-09 に実測)。
+// extractFrontmatter は閉じフェンス以降を捨てるので、URL と ID の検査窓を frontmatter に
+// 狭めると、本文リンクの監視がどの形の編集でも外れる。
 test("フェンス込みチャンクでも本文リンクの差し替えで発火する", () => {
   const body = (u) =>
     `---\ntitle: 学校教育法\n---\n\n詳細は[提要](${u})を参照。`;
@@ -180,7 +213,7 @@ test("フェンス込みチャンクでも本文リンクの差し替えで発�
       body("https://www.mext.go.jp/b.pdf")
     )
   );
-  assert.match(reasonOf(out), /^  urls \(inspected chunk\):$/m);
+  assert.match(reasonOf(out), /^  urls \(whole file\):$/m);
 });
 
 test("フェンス込みチャンクで本文だけ推敲しても発火しない", () => {
@@ -236,7 +269,7 @@ test("重複 URL の 1 本削除で発火する(集合ではなく多重集合)"
       "  - url: https://a.go.jp/1"
     )
   );
-  assert.match(reasonOf(out), /^  urls \(inspected chunk\):$/m);
+  assert.match(reasonOf(out), /^  urls \(whole file\):$/m);
 });
 
 // --- 誤検知しないこと -----------------------------------------------------
@@ -432,8 +465,6 @@ test("Write: 新規ファイルの作成は通す(比較対象が無い)", () =>
 // 読めない = 検証できない。素通りさせると「確認したことになっている」ので、
 // 確認を出す側に倒す。ENOENT(新規作成)だけが通る。
 test("Write: 現物を読めないときは確認を出す", () => {
-  const fs = require("node:fs");
-  const os = require("node:os");
   // パスは法令エントリに見えるが実体がディレクトリ = 読めば EISDIR
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "law-guard-"));
   const decoy = path.join(dir, "src/content/laws/decoy.md");
@@ -451,12 +482,745 @@ test("Write: 現物を読めないときは確認を出す", () => {
   }
 });
 
+// --- 値の一部だけの置き換え(#463) -----------------------------------------
+//
+// 断片にキー名も ID の全体も現れないので、old_string と new_string を比べる形では見えない。
+// 法令エントリと同じ形の見本に当てて確かめる(実物を使うと、内容の更新で赤くなる)。
+
+const PAGE = `---
+title: 教育基本法
+order: 11
+summary: 教育の目的及び理念を定める法律。
+eGovUrl: https://laws.e-gov.go.jp/law/418AC0000000120/
+officialExplanations:
+  - publisher: mext
+    title: 資料室
+    url: https://www.mext.go.jp/b_menu/kihon/index.htm
+    format: html
+  - publisher: mext
+    title: 規定の概要
+    url: https://www.mext.go.jp/b_menu/kihon/about/1354049.htm
+    format: html
+lastVerified: "2026-09-18"
+tags: []
+---
+
+## このページの立場
+
+EduLaw JP は公式解説への入口です。
+
+## 法令本文
+
+- [教育基本法 全文](https://laws.e-gov.go.jp/law/418AC0000000120/)
+`;
+const DATE = "2026-09-18";
+const onPage = (oldStr, newStr, extra) =>
+  run(editOf(place(LAW_PATH, PAGE), oldStr, newStr, extra));
+
+const changes = (reason, key, before, after) =>
+  assert.ok(
+    reason.includes(`  ${key}:\n    before: ${before}\n    after:  ${after}\n`),
+    reason
+  );
+
+test("部分置換: lastVerified の日付だけでも発火する", () => {
+  changes(
+    reasonOf(onPage(DATE, "2099-01-01")),
+    "lastVerified",
+    DATE,
+    "2099-01-01"
+  );
+  const day = DATE.slice(4);
+  assert.match(reasonOf(onPage(`${day}"`, '-12-31"')), /^  lastVerified:$/m);
+});
+
+test("部分置換: 法令 ID の末尾だけでも発火する", () => {
+  const reason = reasonOf(onPage("0120/\nofficial", "0121/\nofficial"));
+  changes(reason, "e-Gov law IDs", "418AC0000000120", "418AC0000000121");
+  assert.match(reason, /^  eGovUrl:$/m);
+});
+
+test("部分置換: ガイドページの法令 ID の末尾だけでも発火する", () => {
+  const p = place(
+    GUIDE,
+    'const a = "https://laws.e-gov.go.jp/law/322AC0000000026";'
+  );
+  assert.match(
+    reasonOf(run(editOf(p, '0026"', '0025"'))),
+    /^  e-Gov law IDs:$/m
+  );
+});
+
+test("部分置換: 本文と summary と tags だけの編集では発火しない", () => {
+  for (const [a, b] of [
+    ["## このページの立場", "## 立場"],
+    ["教育の目的及び理念", "教育の目的と理念"],
+    ["tags: []", 'tags: ["基本"]'],
+    ["## 法令本文\n\n", ""],
+  ]) {
+    assert.ok(!onPage(a, b).stdout, a);
+  }
+});
+
+test("部分置換: 本文にある保護キーと同じ形の行は値として扱わない", () => {
+  const p = place(LAW_PATH, "---\norder: 1\n---\n\ntitle: 例\n");
+  assert.ok(!run(editOf(p, "title: 例", "title: 見本")).stdout);
+});
+
+test("replace_all: 複数箇所を全部当てて比べる", () => {
+  const reason = reasonOf(onPage("0120", "0121", { replace_all: true }));
+  changes(
+    reason,
+    "e-Gov law IDs",
+    "418AC0000000120 | 418AC0000000120",
+    "418AC0000000121 | 418AC0000000121"
+  );
+  assert.ok(!onPage("教育の", "きょういくの", { replace_all: true }).stdout);
+});
+
+test("当てられない Edit は、値を確かめられないとして確認を出す", () => {
+  const cannot = (why) => new RegExp(`Cannot verify[^]*${why}`);
+  assert.match(
+    reasonOf(onPage("存在しない文字列", "x")),
+    cannot("old_string is not in the file as is")
+  );
+  assert.match(
+    reasonOf(onPage("format: html", "x")),
+    cannot("old_string matches 2 places in the file")
+  );
+  assert.match(
+    reasonOf(onPage("", "x")),
+    cannot("old_string is empty but the file is not")
+  );
+  assert.doesNotMatch(
+    reasonOf(onPage("存在しない文字列", "x")),
+    /Protected fields changed/
+  );
+});
+
+test("new_string の `$&` などは置換パターンとして解釈しない", () => {
+  changes(reasonOf(onPage(DATE, "$&")), "lastVerified", DATE, "$&");
+});
+
+// Edit は、空の new_string のとき直後の改行も消す。前の行に次の行がつながり、キーが消える
+test("空の new_string で次の行の保護キーが消える編集で発火する", () => {
+  const p = place(
+    LAW_PATH,
+    '---\nformat: pdf\nlastVerified: "2026-01-01"\n---\n'
+  );
+  changes(
+    reasonOf(run(editOf(p, "pdf", ""))),
+    "lastVerified",
+    "2026-01-01",
+    "∅"
+  );
+});
+
+test("空の new_string の replace_all でも、次の行の保護キーが消える編集で発火する", () => {
+  const p = place(
+    LAW_PATH,
+    "---\nformat: pdf\nlastVerified: 2026-01-01\n---\n"
+  );
+  changes(
+    reasonOf(run(editOf(p, "pdf", "", { replace_all: true }))),
+    "lastVerified",
+    "2026-01-01",
+    "∅"
+  );
+});
+
+// replace_all の削除で改行ごと消えるのは、直後が改行の箇所だけ。残る箇所の扱いが版で
+// 変わっても見逃さないよう、全部消えた形とも比べている
+test("空の new_string の replace_all は、改行を消さない当て方でも比べる", () => {
+  const p = place(LAW_PATH, "---\ntitle: AXB\nformat: X\ntags: []\n---\n");
+  changes(
+    reasonOf(run(editOf(p, "X", "", { replace_all: true }))),
+    "title",
+    "AXB",
+    "AB"
+  );
+});
+
+test("frontmatter の区切りをまたぐ・壊す編集で確認を出す", () => {
+  const across = reasonOf(
+    onPage(`"${DATE}"\ntags: []\n---`, '"2099-01-01"\ntags: []\n---')
+  );
+  assert.match(across, /^  lastVerified:$/m);
+  assert.ok(!onPage("tags: []\n---\n", 'tags: ["a"]\n---\n').stdout);
+  assert.match(
+    reasonOf(onPage("tags: []\n---\n", "tags: []\n")),
+    /frontmatter block not found: after the edit/
+  );
+  // 途中に区切りを足すと、後ろのキーが frontmatter から外れる
+  assert.match(
+    reasonOf(onPage("officialExplanations:\n", "---\nofficialExplanations:\n")),
+    /^  lastVerified:$/m
+  );
+});
+
+test("frontmatter が元から壊れているファイルの編集は確認を出す", () => {
+  const p = place(LAW_PATH, "---\ntitle: a\n本文\n");
+  assert.match(
+    reasonOf(run(editOf(p, "本文", "本文2"))),
+    /frontmatter block not found: before the edit/
+  );
+  // 編集で直る場合も、直す前の値を正しく読めていないので確認を出す
+  assert.match(
+    reasonOf(run(editOf(p, "本文", "---\n本文"))),
+    /frontmatter block not found: before the edit/
+  );
+});
+
+test("行の移動: 値の並びが変わらなければ黙り、変われば発火する", () => {
+  const line = `lastVerified: "${DATE}"\n`;
+  assert.ok(!onPage(`${line}tags: []\n`, `tags: []\n${line}`).stdout);
+  const p = place(LAW_PATH, "---\n- url: a\n- url: b\n- url: c\n---\n");
+  changes(
+    reasonOf(run(editOf(p, "- url: b\n- url: c", "- url: c\n- url: b"))),
+    "url",
+    "b | c",
+    "c | b"
+  );
+});
+
+test("引用符と前後の空白だけの違いでは発火しない", () => {
+  assert.ok(!onPage(`"${DATE}"`, `'${DATE}'`).stdout);
+  assert.ok(!onPage(`"${DATE}"`, `  ${DATE}  `).stdout);
+});
+
+test("CRLF のファイルでも LF の old_string を当てて比べる", () => {
+  const p = place(LAW_PATH, PAGE.replaceAll("\n", "\r\n"));
+  assert.match(
+    reasonOf(run(editOf(p, `${DATE}"\ntags`, '2099-01-01"\ntags'))),
+    /^  lastVerified:$/m
+  );
+  assert.ok(!run(editOf(p, "立場\n\nEduLaw", "立場\n\nこの EduLaw")).stdout);
+  assert.ok(!run(write(p, PAGE)).stdout, "改行コードだけの違いで鳴る");
+});
+
+test("Edit: あるはずの現物が無い・読めないときは、編集の前後を添えて確認を出す", () => {
+  const p = path.join(TMP, "src/content/laws/new.md");
+  const gone = reasonOf(run(editOf(p, "2026-01-01", "2099-01-01")));
+  assert.match(
+    gone,
+    /could not be read.*ENOENT\n    old_string: 2026-01-01\n    new_string: 2099-01-01\n/
+  );
+  const dir = path.join(TMP, "src/content/laws/dir.md");
+  fs.mkdirSync(dir, { recursive: true });
+  assert.match(
+    reasonOf(run(editOf(dir, "a", "b"))),
+    /could not be read.*EISDIR/
+  );
+  const multi = JSON.stringify({
+    tool_name: "MultiEdit",
+    tool_input: {
+      file_path: dir,
+      edits: [
+        { old_string: "a", new_string: "b" },
+        { old_string: "2026-01-01", new_string: "2099-01-01" },
+      ],
+    },
+  });
+  assert.match(
+    reasonOf(run(multi)),
+    /EISDIR\n    old_string: a\n    new_string: b\n    old_string: 2026-01-01\n    new_string: 2099-01-01\n/
+  );
+});
+
+test("相対パスは入力の cwd から、フォルダのリンクは実体で判定する", () => {
+  const p = place(LAW_PATH, PAGE);
+  const rel = JSON.parse(editOf(path.basename(p), DATE, "2099-01-01"));
+  assert.match(
+    reasonOf(run({ ...rel, cwd: path.dirname(p) })),
+    /^  lastVerified:$/m
+  );
+  const link = path.join(TMP, "linked");
+  fs.symlinkSync(path.dirname(p), link);
+  assert.match(
+    reasonOf(
+      run(editOf(path.join(link, path.basename(p)), DATE, "2099-01-01"))
+    ),
+    /^  lastVerified:$/m
+  );
+});
+
+test("MultiEdit: 前の編集の結果に順に当てて比べる", () => {
+  const multi = (...edits) =>
+    run(
+      JSON.stringify({
+        tool_name: "MultiEdit",
+        tool_input: {
+          file_path: place(LAW_PATH, PAGE),
+          edits: edits.map(([old_string, new_string]) => ({
+            old_string,
+            new_string,
+          })),
+        },
+      })
+    );
+  // 1 件ずつの変化を順に出す。元に戻る変化も出す(全部当てた後だけでは、入れ替えと区別できない)
+  assert.match(
+    reasonOf(multi([DATE, "仮の日付"], ["仮の日付", "2099-01-01"])),
+    /lastVerified:\n.*2026-09-18\n.*仮の日付\n.*仮の日付\n.*2099-01-01\n/
+  );
+  assert.match(reasonOf(multi([DATE, "仮"], ["仮", DATE])), /lastVerified/);
+  assert.ok(!multi(["tags: []", "tags: [a]"], ["目的及び", "目的と"]).stdout);
+  assert.match(reasonOf(multi(["無い文字列", "x"])), /Cannot verify/);
+  // 2 件目以降が当たらないときも、空の new_string が改行を消すときも見逃さない
+  assert.match(
+    reasonOf(multi(["tags: []", "tags: [a]"], ["無い", "x"])),
+    /is not in the file as is \(edit 2 of 2\)\n    old_string: tags: \[\]\n    new_string: tags: \[a\]\n    old_string: 無い\n    new_string: x\n/
+  );
+  const p = place(
+    LAW_PATH,
+    "---\nformat: pdf\nlastVerified: 2026-01-01\ntags: []\n---\n"
+  );
+  const eaten = run(
+    JSON.stringify({
+      tool_name: "MultiEdit",
+      tool_input: {
+        file_path: p,
+        edits: [
+          { old_string: "pdf", new_string: "" },
+          { old_string: "tags: []", new_string: "tags: [a]" },
+        ],
+      },
+    })
+  );
+  changes(reasonOf(eaten), "lastVerified", "2026-01-01", "∅");
+  // 区切りを壊したまま終わるなら出し、途中で壊れても最後に戻れば出さない
+  assert.match(
+    reasonOf(multi(["tags: []\n---", "tags: []"], ["目的及び", "目的と"])),
+    /frontmatter block not found: after the edit/
+  );
+  assert.ok(
+    !multi(["tags: []\n---", "tags: []"], ["tags: []", "tags: []\n---"]).stdout
+  );
+});
+
+test("MultiEdit: 2 つのリンク先の入れ替えで発火する", () => {
+  const swap = (file, content, a, b) =>
+    reasonOf(
+      run(
+        JSON.stringify({
+          tool_name: "MultiEdit",
+          tool_input: {
+            file_path: place(file, content),
+            edits: [
+              { old_string: `甲 ${a}`, new_string: `甲 ${b}` },
+              { old_string: `乙 ${b}`, new_string: `乙 ${a}` },
+            ],
+          },
+        })
+      )
+    );
+  const [a, b] = ["322AC0000000026", "418AC0000000120"];
+  const both = new RegExp(
+    `law IDs:\n    before: ${a}\n    after:  ${b}\n    before: ${b}\n    after:  ${a}\n`
+  );
+  const body = `甲 ${a}\n乙 ${b}\n`;
+  assert.match(swap(LAW_PATH, `---\norder: 1\n---\n${body}`, a, b), both);
+  assert.match(swap(GUIDE, body, a, b), both);
+});
+
+test("Edit / MultiEdit での新規作成は、足した値の確認を出す", () => {
+  const added = {
+    "src/content/laws/created.md": "---\ntitle: 新法\n---\n\n322AC0000000026\n",
+    "src/pages/guides/created.astro": "<p>322AC0000000026</p>\n",
+  };
+  for (const [file, content] of Object.entries(added)) {
+    const p = path.join(TMP, file);
+    const multi = JSON.stringify({
+      tool_name: "MultiEdit",
+      tool_input: {
+        file_path: p,
+        edits: [{ old_string: "", new_string: content }],
+      },
+    });
+    for (const payload of [editOf(p, "", content), multi]) {
+      const reason = reasonOf(run(payload));
+      changes(reason, "e-Gov law IDs", "∅", "322AC0000000026");
+      assert.doesNotMatch(reason, /Cannot verify/);
+    }
+  }
+  const plain = path.join(TMP, "src/pages/plain.astro");
+  assert.ok(!run(editOf(plain, "", "<p>本文</p>\n")).stdout);
+});
+
+// ページでは、共通部分を定数にして `${base}/….pdf` と組む公式 URL がある
+test("ガイド: `${定数}/…` で組んだ URL の差し替えで発火する", () => {
+  const page = [
+    'const siteUrl = "https://law.edu-evidence.org";',
+    "const base =",
+    '  "https://www.cfa.go.jp/x";',
+    "const a = `${base}/a_16.pdf`;",
+    "const b = `${base}#guideline`;",
+    "const c = `${siteUrl}/guides/`;",
+    "const d = `/scenes/${slug}/`;",
+    "const e = `${imported}/e.pdf`;",
+    'const local = "/laws/x";',
+    "const f = `${local}#a`;",
+    "const mixed = `${imported}/m`;",
+    "const g = `${mixed}/g.pdf`;",
+    "",
+  ].join("\n");
+  const on = (oldStr, newStr) =>
+    run(editOf(place(GUIDE, page), oldStr, newStr));
+  const urls = "urls (whole file)";
+  const x = "https://www.cfa.go.jp/x";
+  changes(reasonOf(on("a_16", "a_46")), urls, `${x}/a_16.pdf`, `${x}/a_46.pdf`);
+  changes(
+    reasonOf(on("#guideline", "#leaflet")),
+    urls,
+    `${x}#guideline`,
+    `${x}#leaflet`
+  );
+  changes(
+    reasonOf(on("/e.pdf", "/f.pdf")),
+    urls,
+    "${imported}/e.pdf",
+    "${imported}/f.pdf"
+  );
+  assert.ok(!on("}/guides/", "}/laws/").stdout, "自サイトの URL");
+  assert.ok(!on("${slug}/", "${id}/").stdout, "自サイトのパス");
+  assert.ok(!on("}#a`", "}#b`").stdout, "URL でないと分かる定数");
+  changes(
+    reasonOf(on("/g.pdf", "/h.pdf")),
+    urls,
+    "${mixed}/g.pdf",
+    "${mixed}/h.pdf"
+  );
+});
+
+// 定数の値を決められないときに外すと、公式 URL の差し替えが確認なしで通る
+test("ガイド: URL かどうかを決められない定数は、`${名前}/…` のまま確認を出す", () => {
+  const url = "https://www.cfa.go.jp/x";
+  const on = (defs) =>
+    run(
+      editOf(
+        place(GUIDE, `${defs}\nconst a = \`\${base}/a_1.pdf\`;\n`),
+        "a_1",
+        "a_2"
+      )
+    );
+  for (const defs of [
+    `const base = "${url}";\nconst f = () => {\n  const base = "/laws";\n};`,
+    `const base = "${url}";\n// const base = "/old";`,
+    `const base = "${url}";\n// const base = "https://schema.org";`,
+    `const base = "/laws";\nconst f = (base) => base;`,
+    `let base = "";\nbase = "${url}";`,
+    'let base = "/laws";',
+    'const base = "" + host;',
+    'const base = "/x" in m ? m.x : y;',
+    'const base = "";',
+    'const base = "/";',
+    'const base = "//www.cfa.go.jp/x";',
+    'const base = "/\\\\www.cfa.go.jp/x";',
+    'const base = "www.cfa.go.jp";',
+    'const base: string = "/laws";',
+    "const base = `https://${host}`;",
+  ])
+    changes(
+      reasonOf(on(defs)),
+      "urls (whole file)",
+      "${base}/a_1.pdf",
+      "${base}/a_2.pdf"
+    );
+  for (const scheme of ["http", "https"])
+    changes(
+      reasonOf(on(`const base = "${scheme}://www.mext.go.jp";`)),
+      "urls (whole file)",
+      `${scheme}://www.mext.go.jp/a_1.pdf`,
+      `${scheme}://www.mext.go.jp/a_2.pdf`
+    );
+  for (const defs of ['const base = "/laws/x";', "const base = `/laws/${s}`;"])
+    assert.ok(!on(defs).stdout, defs);
+});
+
+// 名前や値を読み違えて展開をやめると、`${名前}/…` のまま前後が同じになり、確認が出ない
+test("ガイド: `$` を含む名前の定数と、大文字の `HTTPS://` も展開して比べる", () => {
+  const on = (defs, newDefs, name) =>
+    reasonOf(
+      run(
+        editOf(
+          place(GUIDE, `${defs}\nconst a = \`\${${name}}/a.pdf\`;\n`),
+          defs,
+          newDefs
+        )
+      )
+    );
+  changes(
+    on('const $k = "/www.cfa.go.jp";', 'const $k = "//www.cfa.go.jp";', "$k"),
+    "urls (whole file)",
+    "∅",
+    "${$k}/a.pdf"
+  );
+  const pair = (a, b) =>
+    `const k1 = "HTTPS://${a}";\nconst k2 = "HTTPS://${b}";`;
+  const [a, b] = ["www.cfa.go.jp", "www.mext.go.jp"];
+  changes(
+    on(pair(a, b), pair(b, a), "k1"),
+    "urls (whole file)",
+    `HTTPS://${a}/a.pdf`,
+    `HTTPS://${b}/a.pdf`
+  );
+});
+
+test("YAML: 次の行へ続く値・コロンの前の空白・引用符つきのキー・片側の引用符を読む", () => {
+  const law =
+    '---\ntitle: 教育基本法\nlist:\n  - title: 解説\n    url: /a\nlastVerified: "2026-01-01"\n---\n';
+  const on = (oldStr, newStr) =>
+    reasonOf(run(editOf(place(LAW_PATH, law), oldStr, newStr)));
+  changes(
+    on("基本法\n", "基本法\n\n  施行令\n"),
+    "title",
+    "教育基本法",
+    "教育基本法 施行令"
+  );
+  changes(on("解説\n", "解説\n      追補\n"), "title", "解説", "解説 追補");
+  changes(
+    on("list:", 'publishedAt : "2020-01-01"\nlist:'),
+    "publishedAt",
+    "∅",
+    "2020-01-01"
+  );
+  changes(
+    on("list:", '"publishedAt": 2020-01-01\nlist:'),
+    "publishedAt",
+    "∅",
+    "2020-01-01"
+  );
+  changes(on("解説", '解説"'), "title", "解説", '解説"');
+  changes(on("解説", '"解説'), "title", "解説", '"解説');
+  assert.match(
+    on(
+      'lastVerified: "2026-01-01"',
+      'x: |\n  lastVerified: "2026-01-01"\n"lastVerified": "2026-12-27"'
+    ),
+    /^  lastVerified:$/m
+  );
+  assert.deepEqual(
+    [...captureProtectedFields("title:\n  続き\r\n  - url: a\r\n  order: 1")],
+    [
+      ["title", ["続き - url: a order: 1"]],
+      ["order", ["1"]],
+      ["url", ["a"]],
+    ]
+  );
+});
+
+test("対象外のまだ無いファイルでも落ちない", () => {
+  const p = path.join(TMP, "no-such-dir/new.md");
+  for (const payload of [editOf(p, "", "x"), write(p, "x")])
+    assert.deepEqual(run(payload), { exitCode: 0 });
+});
+
+test("laws/ に置いた、外のファイルへのリンクも対象にする", () => {
+  const real = place("store/x.md", PAGE);
+  const link = path.join(TMP, "src/content/laws/link.md");
+  fs.symlinkSync(real, link);
+  assert.match(
+    reasonOf(run(editOf(link, DATE, "2099-01-01"))),
+    /^  lastVerified:$/m
+  );
+});
+
+test("ガイド: Write・MultiEdit・リンク越し・検証できないときも確認を出す", () => {
+  const [a, b] = ["322AC0000000026", "322AC0000000025"];
+  const p = place(GUIDE, `<p>${a}</p>`);
+  const id = (payload) =>
+    changes(reasonOf(run(payload)), "e-Gov law IDs", a, b);
+  id(write(p, `<p>${b}</p>`));
+  id(
+    JSON.stringify({
+      tool_name: "MultiEdit",
+      tool_input: {
+        file_path: p,
+        edits: [
+          { old_string: a, new_string: b },
+          { old_string: "<p>", new_string: "<p >" },
+        ],
+      },
+    })
+  );
+  const link = path.join(TMP, "linked-pages");
+  fs.symlinkSync(path.dirname(p), link);
+  id(editOf(path.join(link, path.basename(p)), "0026", "0025"));
+  assert.match(reasonOf(run(editOf(p, "無い", "x"))), /is not in the file/);
+  const dir = path.join(TMP, "src/pages/dir.astro");
+  fs.mkdirSync(dir, { recursive: true });
+  for (const payload of [editOf(dir, "a", "b"), write(dir, "x")])
+    assert.match(reasonOf(run(payload)), /could not be read.*EISDIR/);
+});
+
+test("Write: 区切りを消す上書きと、cwd からの相対パスでも確認を出す", () => {
+  const p = place(LAW_PATH, "---\ntitle: a\norder: 1\n---\n本文\n");
+  assert.match(
+    reasonOf(run(write(p, "title: a\norder: 1\n本文\n"))),
+    /frontmatter block not found: after the edit/
+  );
+  const rel = JSON.parse(write(LAW_PATH, "---\ntitle: b\norder: 1\n---\n"));
+  changes(reasonOf(run({ ...rel, cwd: TMP })), "title", "a", "b");
+});
+
+test("old_string の CRLF を LF に直して当てる", () => {
+  const p = place(LAW_PATH, "---\r\ntitle: a\r\n---\r\n本文1\r\n本文2\r\n");
+  assert.ok(!run(editOf(p, "本文1\r\n本文2", "本文")).stdout);
+});
+
+test("改行で終わる old_string の削除では、次の行をつなげない", () => {
+  const p = place(LAW_PATH, "---\nsummary: a追記\n\norder: 1\n---\n");
+  assert.ok(!run(editOf(p, "追記\n", "")).stdout);
+});
+
+test("当てられない編集では、前後で違う行を省略せずに出す", () => {
+  const block = (url, d) =>
+    `title: 解説\nurl: ${url}\npublisher: mext\npublishedAt: “${d}”\nformat: pdf`;
+  const reason = reasonOf(
+    onPage(block("/a", "2022-12-06"), block("/b", "2023-02-20"))
+  );
+  assert.match(
+    reason,
+    /    old_string: …\nurl: \/a\npublisher: mext\npublishedAt: “2022-12-06”\n…\n    new_string: …\nurl: \/b\npublisher: mext\npublishedAt: “2023-02-20”\n…\n/
+  );
+  assert.doesNotMatch(reason, /title: 解説|format: pdf|changed in/);
+  const long = `旧${"あ".repeat(5000)}`;
+  assert.ok(
+    reasonOf(onPage(long, "新")).includes(
+      `old_string: ${long}\n    new_string: 新\n`
+    )
+  );
+  assert.match(
+    reasonOf(onPage("無\r\n旧", "無\n新")),
+    /old_string: …\n旧\n    new_string: …\n新\n/
+  );
+  assert.match(reasonOf(onPage("無い", "")), /new_string: ∅\n/);
+  assert.match(reasonOf(onPage("", "x")), /old_string: ∅\n/);
+  // 増えた行・消えた行だけの編集で、両端の一致を二重に数えない
+  assert.match(
+    reasonOf(onPage("無\n無", "無\n無\n無")),
+    /old_string: …\n    new_string: …\n無\n|old_string: …\n…?\n?    new_string: …\n無/
+  );
+});
+
+test("YAML のコメントは値に入れない", () => {
+  const law =
+    '---\ntitle: 教育基本法 # 略称なし\nurl: "/a#b" # 控え\norder: 1#2\nlastVerified: 2026-01-01\n  # 次回は12月\n---\n';
+  const on = (oldStr, newStr) =>
+    run(editOf(place(LAW_PATH, law), oldStr, newStr));
+  for (const [a, b] of [
+    ["次回は12月", "次回は3月"],
+    ["  # 次回は12月\n", ""],
+    ["略称なし", "通称なし"],
+    [" # 控え\n", "\n"],
+    ["01-01\n", "01-01 # 再確認\n"],
+  ])
+    assert.ok(!on(a, b).stdout, a);
+  changes(reasonOf(on("a#b", "a#c")), "url", "/a#b", "/a#c");
+  changes(reasonOf(on("1#2", "1#3")), "order", "1#2", "1#3");
+  // # で始まっても、閉じていない引用符と複数行文字列の中なら値
+  for (const [open, close] of [
+    ['"a', '"'],
+    ['"a', ""],
+    ["|", ""],
+  ]) {
+    const v = place(LAW_PATH, `---\ntitle: ${open}\n  # b\n  c${close}\n---\n`);
+    assert.match(reasonOf(run(editOf(v, "# b", "# d"))), /^  title:$/m, open);
+  }
+  assert.deepEqual(
+    captureProtectedFields(
+      `title: 'it''s # 1' # c\ntitle: "a\\" # b" # c\ntitle: "a" b\ntitle: # c\ntitle: a\n  b  \ntitle: |\n  a\n  b`
+    ).get("title"),
+    ["it''s # 1", 'a\\" # b', '"a" b', "a b", "| a b"]
+  );
+});
+
+test("YAML: コメント・タグの後ろの値と、複数行文字列の見出しのコメントを読み分ける", () => {
+  const on = (title, oldStr, newStr) =>
+    run(
+      editOf(
+        place(LAW_PATH, `---\ntitle: ${title}\norder: 1\n---\n`),
+        oldStr,
+        newStr
+      )
+    );
+  for (const title of [
+    "|\n  a # b",
+    ">\n  a # b",
+    "| # c\n  a # b",
+    "!!str |\n  a # b",
+    '!!str "a # b"',
+    "&x 'a # b'",
+    '# c\n  "a # b"',
+    "# c\n  # c\n  |\n  a # b",
+    "# c\n  !!str |\n  a # b",
+  ])
+    assert.match(reasonOf(on(title, "# b", "# d")), /^  title:$/m, title);
+  for (const title of [
+    "| # c\n  a",
+    "|\t# c\n  a",
+    ">-  # c\n  a",
+    "# c\n  a",
+    '# c\n  "a"',
+    "a\t# c",
+    '"a"  # c',
+    '"a"\t# c',
+  ])
+    assert.ok(!on(title, "# c", "# d").stdout, title);
+});
+
+test("frontmatter が壊れた法令では、変わっていない値を足したように出さない", () => {
+  const p = place(LAW_PATH, "---\ntitle: a\nlastVerified: 2026-01-01\n本文\n");
+  assert.doesNotMatch(
+    reasonOf(run(editOf(p, "本文", "---\n本文"))),
+    /Protected fields changed/
+  );
+});
+
+test("理由文: 1 件の変化・離れた 2 件の変化・1 件の追加で、変わっていない値を並べない", () => {
+  const reason = reasonOf(onPage("about/1354049.htm", "about/1354050.htm"));
+  assert.match(reason, /1354049[^]*1354050/);
+  assert.doesNotMatch(reason, /kihon\/index\.htm/);
+  assert.doesNotMatch(reasonOf(onPage("index.htm", "top.htm")), /1354049/);
+
+  // 並べ替えると位置がずれる集合でも、差だけを出す
+  const ids = ["111AC0000000001", "222AC0000000002", "333AC0000000003"];
+  const p = place(GUIDE, ids.map((i) => `https://a.go.jp/${i}`).join("\n"));
+  const moved = reasonOf(run(editOf(p, ids[0], "444AC0000000004")));
+  changes(moved, "e-Gov law IDs", ids[0], "444AC0000000004");
+  changes(
+    moved,
+    "urls (whole file)",
+    `https://a.go.jp/${ids[0]}`,
+    "https://a.go.jp/444AC0000000004"
+  );
+
+  // 離れた 2 件の変化は、間の変わっていない値を挟まない。同じ値を増やしたときは増えた分だけ
+  const law = place(LAW_PATH, "---\n- url: a\n- url: b\n- url: c\n---\n");
+  changes(
+    reasonOf(run(write(law, "---\n- url: x\n- url: b\n- url: y\n---\n"))),
+    "url",
+    "a | c",
+    "x | y"
+  );
+  changes(
+    reasonOf(run(editOf(law, "- url: c", "- url: c\n- url: c"))),
+    "url",
+    "∅",
+    "c"
+  );
+});
+
 // --- 理由文 ---------------------------------------------------------------
 //
 // 理由文は ask の場で人間が読む唯一の情報。ここが壊れると、
 // ガードは「鳴るが何も伝えない」状態になり、空押しを育てる。
 
 test("理由文にファイルパスが入る", () => {
+  assert.match(
+    reasonOf(onPage("無い", "x")),
+    /Cannot verify protected fields in .*basic-act-on-education\.md:/
+  );
   assert.match(
     reasonOf(run(edit("order: 11", "order: 12"))),
     /src\/content\/laws\/basic-act-on-education\.md/
@@ -471,27 +1235,22 @@ test("片側が空のときは ∅ を出す", () => {
 
 test("複数値は区切って並べる", () => {
   const reason = reasonOf(
-    run(edit("title: a\ntitle: b", "title: a\ntitle: c"))
+    run(edit("title: a\ntitle: b", "title: c\ntitle: d"))
   );
   assert.match(reason, /before: a \| b/);
-  assert.match(reason, /after: {2}a \| c/);
+  assert.match(reason, /after: {2}c \| d/);
 });
 
 // 素朴な先頭切り詰めは、この repo の実データで before/after を同一に見せる。
 // mext の content URL には 57 文字目まで一致する 3 本組が実在する。
 test("長い URL でも差分の箇所が理由文に残る", () => {
-  const base =
-    "https://www.mext.go.jp/content/20260423-mxt_syoto01-000028144_0";
-  const reason = reasonOf(
-    run(edit(`    url: ${base}1.pdf`, `    url: ${base}2.pdf`))
-  );
-  const before = reason.match(/before: (.+)/)[1];
-  const after = reason.match(/after: {2}(.+)/)[1];
-  assert.notEqual(
-    before,
-    after,
-    "理由文の before と after が同一では確認しようがない"
-  );
+  const url = (mid, end) =>
+    `https://www.cfa.go.jp/assets/${"x".repeat(60)}/${mid}/${"y".repeat(60)}_0${end}.pdf`;
+  for (const [a, b] of [
+    [url("fdf4848a", 1), url("fdf4848a", 2)],
+    [url("fdf4848a", 1), url("0df4848a", 1)],
+  ])
+    changes(reasonOf(run(edit(`    url: ${a}`, `    url: ${b}`))), "url", a, b);
 });
 
 // --- 探索コスト -----------------------------------------------------------
@@ -525,6 +1284,11 @@ test("空白の多い入力でも探索が線形にとどまる", () => {
   for (const key of PROTECTED_KEYS) {
     const t0 = process.hrtime.bigint();
     captureProtectedFields(`${key}: a${" ".repeat(32 * 1024)}b`);
+    captureProtectedFields(`${key}${" ".repeat(32 * 1024)}`);
+    captureProtectedFields(`${key}: a${"\n  b".repeat(8 * 1024)}`);
+    captureProtectedFields(`${key}: "${"a\\".repeat(16 * 1024)}`);
+    captureProtectedFields(`${key}: a${"\n".repeat(32 * 1024)}b`);
+    captureProtectedFields(`${key}: a\n${" ".repeat(32 * 1024)}`);
     const inLine = Number(process.hrtime.bigint() - t0) / 1e6;
     assert.ok(
       inLine < 500,
@@ -556,9 +1320,8 @@ test("空白の多い入力でも探索が線形にとどまる", () => {
 
 const GUIDE = "src/pages/guides/legal-hierarchy.astro";
 
-// URL 全体を含まない断片で ID の数字だけを書き換える編集は、
-// URL 集合にも `eGovUrl:` の行にも現れない。最小かつ最も危険な形なので、
-// ID そのものを別に見る。
+// ファイルに ID だけが(URL を伴わずに)書かれていると、その書き換えは URL 集合にも
+// `eGovUrl:` の行にも現れない。ID そのものを別に見る。
 test("ID だけの Edit でも発火する(法令エントリ)", () => {
   const reason = reasonOf(run(edit("418AC0000000120", "418AC0000000121")));
   assert.match(reason, /^  e-Gov law IDs:$/m);
@@ -601,7 +1364,7 @@ test("ガイド: e-Gov の法令 ID を差し替えると発火する", () => {
       )
     )
   );
-  assert.match(reason, /^  urls \(inspected chunk\):$/m);
+  assert.match(reason, /^  urls \(whole file\):$/m);
 });
 
 // 実ファイルの `const details = [...]` は各キーが行頭にインデントで並ぶ。
@@ -657,7 +1420,7 @@ test("ガイド: 自サイト以外の外部リンクは見る", () => {
       )
     )
   );
-  assert.match(reason, /^  urls \(inspected chunk\):$/m);
+  assert.match(reason, /^  urls \(whole file\):$/m);
 });
 
 test("PAGE_PATH_RE: src/pages 配下の .astro だけにマッチする", () => {
@@ -681,16 +1444,10 @@ test("targetKind: 法令エントリとページを区別し、それ以外は�
 
 test("MultiEdit: 1 件でも保護キーが変われば発火する", () => {
   const out = run(
-    JSON.stringify({
-      tool_name: "MultiEdit",
-      tool_input: {
-        file_path: LAW_PATH,
-        edits: [
-          { old_string: "本文の typo", new_string: "本文の typo 修正" },
-          { old_string: "order: 11", new_string: "order: 3" },
-        ],
-      },
-    })
+    multiEdit([
+      { old_string: "本文の typo", new_string: "本文の typo 修正" },
+      { old_string: "order: 11", new_string: "order: 3" },
+    ])
   );
   assert.match(reasonOf(out), /^  order:$/m);
 });
@@ -698,30 +1455,16 @@ test("MultiEdit: 1 件でも保護キーが変われば発火する", () => {
 // 保護変更を末尾にだけ置くと「最後の 1 件しか見ない」実装を見逃す。両端を置く。
 test("MultiEdit: 保護変更が 1 件目にあっても発火する", () => {
   const out = run(
-    JSON.stringify({
-      tool_name: "MultiEdit",
-      tool_input: {
-        file_path: LAW_PATH,
-        edits: [
-          { old_string: "order: 11", new_string: "order: 3" },
-          { old_string: "本文の typo", new_string: "本文の typo 修正" },
-        ],
-      },
-    })
+    multiEdit([
+      { old_string: "order: 11", new_string: "order: 3" },
+      { old_string: "本文の typo", new_string: "本文の typo 修正" },
+    ])
   );
   assert.match(reasonOf(out), /^  order:$/m);
 });
 
 test("MultiEdit: すべて本文なら発火しない", () => {
-  const out = run(
-    JSON.stringify({
-      tool_name: "MultiEdit",
-      tool_input: {
-        file_path: LAW_PATH,
-        edits: [{ old_string: "本文 a", new_string: "本文 b" }],
-      },
-    })
-  );
+  const out = run(multiEdit([{ old_string: "本文 a", new_string: "本文 b" }]));
   assert.ok(!out.stdout);
 });
 
