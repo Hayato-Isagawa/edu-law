@@ -23,6 +23,9 @@ test("PROTECTED_KEYS と抽出の正規表現が Edit 側ガードと一致す�
     "URL_RE",
     "EGOV_ID_RE",
     "BOILERPLATE_URL_RE",
+    "TEMPLATE_URL_RE",
+    "STRING_CONST_RE",
+    "SITE_PATH_RE",
   ]) {
     assert.ok(guard[name] instanceof RegExp, name);
     assert.equal(guard[name].source, editGuard[name].source, name);
@@ -75,6 +78,24 @@ test("保護値の抽出が実データ全件で Edit 側ガードと一致す�
     // 値の前後の空白・空白だけの値・空の値(値の取り方は valueAfterColon の複製が決める)
     "title: a  b \t\norder:  \t\neGovUrl:\nurl:'x'",
     "https://law.edu-evidence.org/x https://schema.org/Thing 322AC0000000026",
+    // 次の行へ続く値・引用符つきのキー・コロンの前の空白・片側の引用符・定数で組む URL
+    "title: a\n\n  続き\r\n  - url: b\n    c\norder:\n  1",
+    "\"title\": a\n'order' : 2\nurl: b\"\nurl: \"b\neGovUrl: 'c'",
+    // コメント・引用符の中の #・複数行の引用符・複数行文字列・引用符の後ろの文字
+    "title: a # c\n  # d\norder: 1#2\nurl: \"b # c\" # d\neGovUrl: 'it''s' # e",
+    'title: "a\n  # b\n  c"\nurl: |\n  # x\n  y\norder: "a" b # c\npublishedAt: # z',
+    // コメント・タグの後ろの値、見出しのコメント、タブと空白 2 つの後ろのコメント
+    'title: # c\n  # c\n  "a # b"\nurl: !!str | # c\n  a # b\norder: &x "a # b"\neGovUrl: *x # b',
+    "title: |  # c\n  a # b\nurl: >- # c\n  a # b\norder: 1\t# c\neGovUrl: \"a\"  # c\npublishedAt: 'b'\t# c",
+    // 値を決められない定数と、決められる定数
+    'const k1 = "/x"; // const k2 = "/y"\nconst k2 = "https://b.go.jp";\nconst k3 = "//c.go.jp";\nconst k4 = "" + e;\nlet k5 = "/f";\nconst k6 = "http://g.go.jp";\nconst k7 = `https://${h}`;\n`${k1}/1` `${k2}/1` `${k3}/1` `${k4}/1` `${k5}/1` `${k6}/1` `${k7}/1`',
+    // 見出しとコメントの間のタブ、`$` を含む定数名、大文字の HTTPS://
+    "title: |\t# c\n  a",
+    'const $k1 = "https://a.go.jp";\nconst k2 = "HTTPS://b.go.jp";\n`${$k1}/1` `${k2}/1`',
+    // 引用符の中の \" と、続きの行の後ろの空白
+    'title: "a\\" # b" # c\nurl: a\n  b  ',
+    'const p = "/x"; const q = `${r}/y`;\n`${p}/b` `${q}/c`',
+    'const x =\n  "https://a.go.jp";\n`${x}/b.pdf` `${y}#c` `/s/${z}/`',
   ]) {
     assert.deepEqual(
       guard.captureProtectedFields(fm),
@@ -82,6 +103,20 @@ test("保護値の抽出が実データ全件で Edit 側ガードと一致す�
       JSON.stringify(fm)
     );
   }
+});
+
+test("変わった値の選び方が Edit 側ガードと一致し、長い URL を省略しない", () => {
+  for (const [key, before, after] of [
+    ["__urls__", ["a", "b", "c"], ["b", "c", "d"]],
+    ["__egovIds__", ["a", "a"], ["a"]],
+    ["url", ["a", "b", "c"], ["x", "b", "y"]],
+    ["title", ["a", "b"], ["a", "x", "b"]],
+    ["title", ["a"], ["a", "a"]],
+  ])
+    assert.deepEqual(
+      guard.changedOnly({ key, before, after }),
+      editGuard.changedOnly({ key, before, after })
+    );
 });
 
 test("require するのは node の組み込みだけ", () => {
@@ -386,6 +421,16 @@ test("Post: 保護キー以外の変更だけなら何も出さず、控えも�
   assert.deepEqual(fs.readdirSync(ctx.stateDir), []);
 });
 
+test("Post: 拡張子が .mdx の法令も、保護キーの変化を出す", () => {
+  const ctx = makeRepo();
+  const mdx = X.replace(/\.md$/, ".mdx");
+  fs.renameSync(path.join(ctx.root, X), path.join(ctx.root, mdx));
+  const out = roundTrip(ctx, () =>
+    rewrite(ctx, mdx, "lastVerified: 2026-09-01", "lastVerified: 2026-09-09")
+  );
+  assert.match(out.systemMessage ?? "", /lastVerified/);
+});
+
 test("PostToolUseFailure: 失敗したコマンドの途中の書き換えも出す", () => {
   const ctx = makeRepo();
   const out = roundTrip(
@@ -481,6 +526,20 @@ test("Post: 法令の本文の URL・法令 ID の書き換えも出す(控え�
   const context = out.hookSpecificOutput?.additionalContext ?? "";
   assert.match(context, /laws\/x\.md __urls__/);
   assert.match(context, /laws\/x\.md __egovIds__/);
+});
+
+test("Post: 定数で組んだ長い URL の書き換えを、前後で違う値を省略せずに出す", () => {
+  const ctx = makeRepo();
+  const base = `https://www.cfa.go.jp/${"x".repeat(150)}`;
+  const page = `const b = "${base}";\nconst u = \`\${b}/a_1.pdf\`;\n`;
+  fs.writeFileSync(path.join(ctx.root, P), page);
+  const out = roundTrip(ctx, () => rewrite(ctx, P, "a_1", "a_2"));
+  assert.ok(
+    out.systemMessage.includes(
+      `__urls__:\n    before: ${base}/a_1.pdf\n    after:  ${base}/a_2.pdf\n`
+    ),
+    out.systemMessage
+  );
 });
 
 test("Pre: src/pages への書き換えは、このリポに向いたときだけ ask する", () => {
@@ -612,6 +671,58 @@ test("Pre が 1 本で Post が 2 本なら、2 本目は照合できなかっ�
   );
 });
 
+// 片方の checkout だけが古いとき(同時に走る)と、git pull などがガード自身を更新したとき
+// (Pre と Post で版が違う)に、抽出の違いを値の変化と取り違えない。本物の変化は知らせる
+test("Pre と Post で抽出の違う版が走っても、本物の変化だけを知らせる", () => {
+  const other = path.join(tmp("bash-fm-other-"), "guard.cjs");
+  const src = fs.readFileSync(
+    path.join(__dirname, "..", "bash-frontmatter-guard.cjs"),
+    "utf8"
+  );
+  const changed = src.replace(
+    "const EGOV_ID_RE = /\\b\\d{3}",
+    "const EGOV_ID_RE = /\\b\\d{9}"
+  );
+  assert.notEqual(changed, src);
+  fs.writeFileSync(other, changed);
+  const old = require(other);
+  for (const [pre, post] of [
+    [[old], [guard]],
+    [[guard], [old]],
+    [
+      [old, guard],
+      [guard, old],
+    ],
+  ])
+    for (const edited of [false, true]) {
+      const ctx = makeRepo();
+      const at = (guards, event) =>
+        guards.map((g) =>
+          g.run(
+            {
+              hook_event_name: event,
+              session_id: "sess-1",
+              tool_use_id: "toolu_mix",
+              tool_name: "Bash",
+              tool_input: { command: "git pull" },
+            },
+            { root: ctx.root, stateDir: ctx.stateDir }
+          )
+        );
+      at(pre, "PreToolUse");
+      if (edited) rewrite(ctx, X, "2026-09-01", "2099-01-01");
+      for (const out of at(post, "PostToolUse")) {
+        if (!edited) assert.deepEqual(out, { exitCode: 0 });
+        else
+          assert.match(
+            parsed(out).systemMessage,
+            /\] 1 protected[^]*lastVerified:\n    before: 2026-09-01\n    after:  2099-01-01\n/
+          );
+      }
+      assert.deepEqual(fs.readdirSync(ctx.stateDir), []);
+    }
+});
+
 test("同時に走る 2 本の Post も、どちらも照合して控えと印を残さない", async () => {
   // 印を unlink で取ると、同時の 2 本がどちらも成功して同じ印を取り、控えが残る(APFS で実測)
   const ctx = makeRepo();
@@ -695,7 +806,7 @@ test("Pre: 1 日より古い控えの残骸を消す(権限拒否では Post が
   const ctx = makeRepo();
   const age = (id, ms) => {
     const at = new Date(Date.now() - ms);
-    for (const name of [`sess-1-${id}.json`, `sess-1-${id}.t0`])
+    for (const name of [`sess-1-${id}.text.json`, `sess-1-${id}.text.t0`])
       fs.utimesSync(path.join(ctx.stateDir, name), at, at);
   };
   call(ctx, "PreToolUse", "true", "toolu_old");
@@ -704,10 +815,10 @@ test("Pre: 1 日より古い控えの残骸を消す(権限拒否では Post が
   age("toolu_recent", 23 * 60 * 60 * 1000);
   call(ctx, "PreToolUse", "true", "toolu_new");
   assert.deepEqual(fs.readdirSync(ctx.stateDir).sort(), [
-    "sess-1-toolu_new.json",
-    "sess-1-toolu_new.t0",
-    "sess-1-toolu_recent.json",
-    "sess-1-toolu_recent.t0",
+    `sess-1-toolu_new.text.json`,
+    `sess-1-toolu_new.text.t0`,
+    `sess-1-toolu_recent.text.json`,
+    `sess-1-toolu_recent.text.t0`,
   ]);
 });
 
