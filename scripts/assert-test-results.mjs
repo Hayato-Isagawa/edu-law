@@ -13,6 +13,8 @@
 // そこで実行結果そのものを検査する。TAP の集計行を読み、
 // pass が下限を割るか、skip / todo が 1 件でもあれば落とす。
 // 時間切れのテストは `# fail` に入らず `# cancelled` に入るので、別に見る。
+// `describe` の中の `after` の失敗は、集計のどの行にも入らず終了コードにだけ出るので、終了コードも見る。
+// テストの出力も `# ` の付いた行になって集計より前に出るので、集計行は最後の一致を読む。
 //
 // 使い方: node scripts/assert-test-results.mjs <min-pass> "<glob>"
 
@@ -53,7 +55,9 @@ function main() {
   }
 
   const count = (label) => {
-    const m = (res.stdout ?? "").match(new RegExp(`^# ${label} (\\d+)$`, "m"));
+    const m = [
+      ...(res.stdout ?? "").matchAll(new RegExp(`^# ${label} (\\d+)$`, "gm")),
+    ].at(-1);
     return m ? Number(m[1]) : null;
   };
 
@@ -72,6 +76,10 @@ function main() {
   if (fail > 0) problems.push(`${fail} 件が失敗`);
   if (cancelled > 0)
     problems.push(`${cancelled} 件が時間切れなどで打ち切られた`);
+  if (res.status !== 0 && fail === 0 && cancelled === 0)
+    problems.push(
+      `集計に出ない失敗で node --test が終了コード ${res.status} で終わった`
+    );
   if (pass < minPass)
     problems.push(`pass ${pass} 件が下限 ${minPass} を下回る`);
   if (skipped) problems.push(`${skipped} 件が skip されている`);
