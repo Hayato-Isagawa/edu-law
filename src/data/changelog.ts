@@ -29,6 +29,25 @@ export const typeLabel: Record<ChangeType, { label: string; color: string }> = {
 
 export const changelogEntries: ChangelogEntry[] = [
   {
+    date: "2026-12-27",
+    items: [
+      {
+        type: "update",
+        text: "労働安全衛生のガイドに、令和10年4月から50人未満の学校でもストレスチェックが義務になることの案内を加えました。カスタマーハラスメント対策のガイドには、文部科学省の学校設置者向けガイドラインと、総務省の通知・ポイント集への案内を加えました",
+        links: [
+          {
+            label: "労働安全衛生管理体制",
+            href: "/guides/occupational-safety-health/",
+          },
+          {
+            label: "カスタマーハラスメント対策",
+            href: "/guides/customer-harassment/",
+          },
+        ],
+      },
+    ],
+  },
+  {
     date: "2026-12-26",
     items: [
       {
