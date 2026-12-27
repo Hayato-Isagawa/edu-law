@@ -68,6 +68,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: npm run test:workflows
 
+      # `test:workflows` / `test:hooks` / `test:content` の合否を決める判定器(`scripts/assert-test-*.mjs`)を
+      # 確かめる。判定器が何も調べない形に変わると、3 つともテストが落ちても緑になる。判定器を通さず
+      # `node` で直接走らせる(理由は `scripts/__tests__/gate/assert-test-scripts.test.mjs` の冒頭)。
+      # この手順が消えたことは `test:workflows` が見る。
+      - name: Test gate self check
+        if: ${{ !cancelled() }}
+        run: npm run test:gate
+
       # .claude/hooks/ の frontmatter 不変性ガード(Edit 用と Bash 用)は、壊れても例外を出さず
       # 素通りするだけなので失敗が見えない。フックは dist に入らないため
       # e2e も vrt も届かず、link-check は誤った法令 ID にも 200 を返す。
