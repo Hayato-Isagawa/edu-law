@@ -3,14 +3,17 @@
 //
 // **この口(`npm run test:gate`)は、判定器も `node --test` の親も通さず、`node` でこのファイルを直接走らせる。**
 // 判定器を通すと、判定器が壊れたときに、ここの失敗も同じ判定器が握り潰す。`node --test` の親は、
-// `{ todo: true }` の付いたテストの失敗と、子の 0 以外の終了コードを落として exit 0 で終わる
-// (Node 26.15.1 で実測)。
+// `{ todo: true }` の付いたテストが失敗すると、その失敗も、同じファイルが返した 0 以外の終了コード
+// (下の件数の照合が立てるもの)も落として exit 0 で終わる(Node 26.15.1 で実測)。
 //
 // 判定器を通さないので、「中身が空」「skip」で緑になる形は自分で止める。最後まで走ったテストを下で数え、
 // ファイルごと空にされた形は、別の口のテスト(`GATE_TESTS` を持つもう 1 つのファイル)が件数で止める。
 //
 // **fixture は問題が 1 つだけ出る形にし、stderr の行を完全一致で見る。** 問題が 2 つ出る形だと、
 // 片方の判定を消しても、もう片方で赤のままになる。
+//
+// **失敗・時間切れ・skip・todo・下限割れは、1 件と 2 件の両方で見る。** 1 件だけだと、判定を「1 件のとき
+// だけ」に狭めた形が緑のままになる。
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -90,6 +93,22 @@ function assertGreen(r, pass, floor) {
   );
 }
 
+const SUMMARY = ["# pass 1", "# fail 0", "# cancelled 0"];
+
+/** 本物の `node --test` では作れない出力と終了コードを、spawnSync を差し替えて判定器に渡す */
+function runWithFakeRunner(lines, status) {
+  const dir = fixture({
+    "stub.mjs": `import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+childProcess.spawnSync = () => (${JSON.stringify({ status, stdout: `${lines.join("\n")}\n` })});
+syncBuiltinESMExports();
+`,
+  });
+  return run(RESULTS, ["1", "*.test.mjs"], dir, {
+    NODE_OPTIONS: `--import=${pathToFileURL(path.join(dir, "stub.mjs")).href}`,
+  });
+}
+
 test("results: 通った件数が下限ちょうどなら exit 0 で、TAP も中継する", () => {
   const dir = fixture({
     "a.test.mjs": PASS,
@@ -102,18 +121,27 @@ test("results: 通った件数が下限ちょうどなら exit 0 で、TAP も�
   ran++;
 });
 
-test("results: 通った件数が下限を 1 割ると exit 1", () => {
+test("results: 通った件数が下限を 1 か 2 割ると exit 1", () => {
   const dir = fixture({ "a.test.mjs": PASS, "b.test.mjs": PASS });
   assertRed(
     run(RESULTS, ["3", "*.test.mjs"], dir),
     "pass 2 件が下限 3 を下回る"
   );
+  assertRed(
+    run(RESULTS, ["4", "*.test.mjs"], dir),
+    "pass 2 件が下限 4 を下回る"
+  );
   ran++;
 });
 
-test("results: 失敗が 1 件あると、下限を満たしていても exit 1", () => {
-  const dir = fixture({ "a.test.mjs": PASS, "b.test.mjs": IMPORT + FAIL });
-  assertRed(run(RESULTS, ["1", "*.test.mjs"], dir), "1 件が失敗");
+test("results: 失敗が 1 件か 2 件あると、下限を満たしていても exit 1", () => {
+  for (const n of [1, 2]) {
+    const dir = fixture({
+      "a.test.mjs": PASS,
+      "b.test.mjs": IMPORT + FAIL.repeat(n),
+    });
+    assertRed(run(RESULTS, ["1", "*.test.mjs"], dir), `${n} 件が失敗`);
+  }
   ran++;
 });
 
@@ -159,24 +187,41 @@ describe("s", () => {
   const r = run(RESULTS, ["1", "*.test.mjs"], dir);
   assert.match(r.stdout, /^# fail 0\n# cancelled 0$/m);
   assertRed(r, "集計に出ない失敗で node --test が終了コード 1 で終わった");
+  // シグナルで止められたときの終了コードは null になる
+  assertRed(
+    runWithFakeRunner(SUMMARY, null),
+    "集計に出ない失敗で node --test が終了コード null で終わった"
+  );
   ran++;
 });
 
-test("results: skip が 1 件あると、下限を満たしていても exit 1", () => {
-  const dir = fixture({
-    "a.test.mjs": PASS,
-    "b.test.mjs": `${IMPORT}test("sk", { skip: true }, () => {});\n`,
-  });
-  assertRed(run(RESULTS, ["1", "*.test.mjs"], dir), "1 件が skip されている");
+test("results: skip が 1 件か 2 件あると、下限を満たしていても exit 1", () => {
+  const skipped = 'test("sk", { skip: true }, () => {});\n';
+  for (const n of [1, 2]) {
+    const dir = fixture({
+      "a.test.mjs": PASS,
+      "b.test.mjs": IMPORT + skipped.repeat(n),
+    });
+    assertRed(
+      run(RESULTS, ["1", "*.test.mjs"], dir),
+      `${n} 件が skip されている`
+    );
+  }
   ran++;
 });
 
-test("results: todo が 1 件あると、下限を満たしていても exit 1", () => {
-  const dir = fixture({
-    "a.test.mjs": PASS,
-    "b.test.mjs": `${IMPORT}test("td", { todo: true }, () => { throw new Error("x"); });\n`,
-  });
-  assertRed(run(RESULTS, ["1", "*.test.mjs"], dir), "1 件が todo になっている");
+test("results: todo が 1 件か 2 件あると、下限を満たしていても exit 1", () => {
+  const todo = 'test("td", { todo: true }, () => { throw new Error("x"); });\n';
+  for (const n of [1, 2]) {
+    const dir = fixture({
+      "a.test.mjs": PASS,
+      "b.test.mjs": IMPORT + todo.repeat(n),
+    });
+    assertRed(
+      run(RESULTS, ["1", "*.test.mjs"], dir),
+      `${n} 件が todo になっている`
+    );
+  }
   ran++;
 });
 
@@ -226,25 +271,13 @@ test("results: node --test が集計を出さずに exit 0 で終わったら ex
 });
 
 test("results: pass / fail / cancelled の行が 1 つでも欠けたら exit 1", () => {
-  // 本物の `node --test` では 1 行だけ欠けた形を作れないので、spawnSync を差し替えて出力を渡す
-  const dir = fixture({
-    "stub.mjs": `import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
-childProcess.spawnSync = () => ({ status: 0, stdout: process.env.FAKE_TAP });
-syncBuiltinESMExports();
-`,
-  });
-  const stub = pathToFileURL(path.join(dir, "stub.mjs")).href;
-  const lines = ["# pass 1", "# fail 0", "# cancelled 0"];
-  const withTap = (tap) =>
-    run(RESULTS, ["1", "*.test.mjs"], dir, {
-      NODE_OPTIONS: `--import=${stub}`,
-      FAKE_TAP: `${tap.join("\n")}\n`,
-    });
-  assertGreen(withTap(lines), 1, 1);
-  for (const missing of lines) {
+  assertGreen(runWithFakeRunner(SUMMARY, 0), 1, 1);
+  for (const missing of SUMMARY) {
     assertRed(
-      withTap(lines.filter((line) => line !== missing)),
+      runWithFakeRunner(
+        SUMMARY.filter((line) => line !== missing),
+        0
+      ),
       "TAP の集計行を読めませんでした。"
     );
   }
