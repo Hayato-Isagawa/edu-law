@@ -1,6 +1,6 @@
 # テストの口と下限 — 足し方と、残る限界
 
-`test:workflows` / `test:hooks` / `test:content` は、`scripts/assert-test-files.mjs`(ファイルの存在)と `scripts/assert-test-results.mjs`(pass の下限と、skip / todo が 0 件)を通す。`node --test` は、glob が 0 件・中身が空・全件 skip のどれでも exit 0 で終わるため。
+`test:workflows` / `test:hooks` / `test:content` は、`scripts/assert-test-files.mjs`(ファイルの存在)と `scripts/assert-test-results.mjs`(pass の下限と、失敗・時間切れ・skip / todo が 0 件)を通す。`node --test` は、glob が 0 件・中身が空・全件 skip のどれでも exit 0 で終わるため。
 
 仕組みと理由は、判定器の 2 本、`scripts/__tests__/content/check-source-titles.test.mjs` の末尾、`scripts/__tests__/vrt-targets.test.mjs` の末尾のコメントにある。この文書には、下限の決め方と、CI では止まらない形を置く。
 
