@@ -35,11 +35,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { targets, shotOptions } from "../../vrt/targets.mjs";
+import { parseWorkflow } from "./workflow-yaml.mjs";
 // config は **VRT ジョブと同じ環境でも**読み直す(理由は下の 3 環境の比較テスト)。
 // クエリを変えると ESM のモジュールキャッシュを跨げる。
 const CONFIG_URL = new URL("../../playwright.vrt.config.ts", import.meta.url)
@@ -737,5 +739,98 @@ test("npm run vrt が VRT の config を指している", () => {
   assert.equal(
     PKG.scripts.vrt,
     "npx playwright test --config playwright.vrt.config.ts"
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 判定器 `scripts/assert-test-*.mjs` を確かめる口(`test:gate`)が、消えたり無力になったりしていないかを見る。
+// gate は自分が消されたことに気づけないので、別の口に置く。
+// ---------------------------------------------------------------------------
+
+const GATE_FILE = "scripts/__tests__/gate/assert-test-scripts.test.mjs";
+
+/** `test:gate` で走るテストの数。gate のファイルから数えて決めない(中身を消すと一緒に減るため) */
+const GATE_TESTS = 18;
+
+/** 判定器と gate の写しを作り、結果を見る判定器を何も調べない形に変えて、gate を走らせる */
+function runGateWithBrokenJudge(env = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "test-gate-"));
+  try {
+    for (const rel of [
+      GATE_FILE,
+      "package.json",
+      "scripts/assert-test-files.mjs",
+      "scripts/assert-test-results.mjs",
+    ]) {
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.copyFileSync(path.join(ROOT, rel), path.join(dir, rel));
+    }
+    fs.writeFileSync(path.join(dir, "scripts/assert-test-results.mjs"), "");
+    const clean = { ...process.env, ...env };
+    delete clean.NODE_TEST_CONTEXT;
+    delete clean.NODE_TEST_WORKER_ID;
+    return spawnSync(process.execPath, [path.join(dir, GATE_FILE)], {
+      env: clean,
+      encoding: "utf8",
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("test:gate のテストは 1 ファイルで、決めた件数ある", () => {
+  const files = fs
+    .readdirSync(path.join(ROOT, path.dirname(GATE_FILE)))
+    .filter((name) => name.endsWith(".test.mjs"));
+  assert.deepEqual(files, [path.basename(GATE_FILE)]);
+  const text = read(GATE_FILE);
+  assert.equal(
+    (text.match(/^test\(/gm) ?? []).length,
+    GATE_TESTS,
+    "gate のテストの数と定数がずれている"
+  );
+  assert.match(text, new RegExp(`^const GATE_TESTS = ${GATE_TESTS};$`, "m"));
+});
+
+test("npm script test:gate は、判定器も node --test の親も通さない", () => {
+  // 完全一致で見る。判定器を挟む・`node --test` に変える・` || true` を足す、のどれも赤にする
+  assert.equal(PKG.scripts["test:gate"], `node ${GATE_FILE}`);
+});
+
+test("test:gate が build.yml に、前の手順が落ちても走り、赤が伝わる形で配線されている", () => {
+  // キーの集合ごと見る。`continue-on-error`・`shell`・`env` を足して黙らせる形も赤にする
+  const doc = parseWorkflow(read(".github/workflows/build.yml"));
+  const steps = doc.jobs.build.steps.filter((s) =>
+    s.run?.includes("test:gate")
+  );
+  assert.equal(steps.length, 1, "build.yml に test:gate の手順が 1 つではない");
+  const { name, ...rest } = steps[0];
+  assert.ok(name);
+  assert.deepEqual(rest, {
+    if: "${{ !cancelled() }}",
+    run: "npm run test:gate",
+  });
+});
+
+test("判定器が何も調べない形に変わると、test:gate が赤になる", () => {
+  // gate の側が無力になっていないかを、走らせて見る(先頭の `process.exit(0)`、終了コードの上書きなど)
+  const broken = runGateWithBrokenJudge();
+  assert.equal(broken.status, 1, broken.stdout);
+  // 読み込みの失敗で赤になったのではなく、判定器を通さないテストは最後まで走っている
+  assert.match(
+    broken.stderr,
+    new RegExp(
+      `^\\[gate\\] [1-9]\\d* of ${GATE_TESTS} tests ran to the end$`,
+      "m"
+    )
+  );
+  // テストが 1 件も走らなかったときも赤になる
+  const skipped = runGateWithBrokenJudge({
+    NODE_OPTIONS: "--test-skip-pattern=.",
+  });
+  assert.equal(skipped.status, 1, skipped.stdout);
+  assert.match(
+    skipped.stderr,
+    new RegExp(`^\\[gate\\] 0 of ${GATE_TESTS} tests ran to the end$`, "m")
   );
 });

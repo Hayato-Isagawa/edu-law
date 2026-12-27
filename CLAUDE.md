@@ -37,6 +37,7 @@ npm run format:check # oxfmt の差分検査
 npm run check    # Astro 型チェック
 npm run check:tokens # デザイントークンの規約
 npm run check:sources # 公式解説の書名が正本と 5 つの写し先で一致しているか
+npm run test:gate # テストの合否を決める判定器(scripts/assert-test-*.mjs)のテスト
 npm run test:hooks # .claude/hooks/ の回帰テスト(下限つき)
 npm run test:content # check:sources の回帰テスト(下限つき)
 npm run test:workflows # .github/workflows/ の判定・配線と、VRT の撮影対象・設定の回帰テスト(下限つき)
