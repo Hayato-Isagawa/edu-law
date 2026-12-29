@@ -27,13 +27,19 @@
  *     だけに出す。cwd が前の Bash の `cd` を反映するかは確かめていないので、取りこぼしうる
  *     (事後照合は拾う)
  *   - 事後なので取り消しはしない
+ *   - 控え・判定・照合は子プロセスで走らせ、3 秒(hook の起動からは 4.3 秒)で終わらないか落ちたら
+ *     知らせる。Node が動き出すまでの遅れは数えられず、機体がとても詰まると打ち切りも時間どおりに
+ *     効かないので、hook ごと止められて何も知らせないことがある。入力の JSON は hook 自身が
+ *     読むので、とても大きいときも同じ。事前の判定が終わらないときは、`src/content/laws` か
+ *     `src/pages` を含むコマンドに確認を出すので、機体の負荷がとても高いと、読むだけのコマンドにも
+ *     出ることがある
  *   - 同じ Bash でこのガードが二重に走る(このリポの配線とユーザー環境のディスパッチャ)と、
  *     変化は Post ごとに 2 回出る。Pre だけが二重に走ると控えと印が残り、1 日より古くなると
  *     次の Pre が消す
  *   - 控えの形が違う版(値を控えていた 2026-12 までの版)とは、互いに照合しない。版をまたいだ
  *     Bash では「照合していない」と警告する
- *   - 何が起きても exit 0。ディスパッチャ経由では exit 2 が全 Bash の停止になるため、
- *     失敗は systemMessage の警告で知らせる
+ *   - hook ごと止められたときのほかは、何が起きても exit 0。ディスパッチャ経由では exit 2 が
+ *     全 Bash の停止になるため、失敗は systemMessage の警告で知らせる
  */
 
 "use strict";
@@ -42,6 +48,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { Worker } = require("node:worker_threads");
 
 // ここから抽出の関数までは pre-edit-frontmatter-immutable.cjs の複製(定義の理由は向こうの
 // コメントにある)。一致はテストが実データ全件と合成入力で固定している。
@@ -121,44 +128,246 @@ function templateUrls(chunk) {
   const consts = new Map();
   for (const [, name, value] of chunk.matchAll(STRING_CONST_RE))
     if (names.get(name) - uses(name) === 1) consts.set(name, value);
-  return [...chunk.matchAll(TEMPLATE_URL_RE)].flatMap(([, name, rest]) => {
+  return [...chunk.matchAll(TEMPLATE_URL_RE)].flatMap((m) => {
+    const [, name, rest] = m;
     const value = consts.get(name) ?? "";
     if (SITE_PATH_RE.test(value)) return [];
-    return [(/^https?:[^$]*$/i.test(value) ? value : `\${${name}}`) + rest];
+    const base = /^https?:[^$]*$/i.test(value) ? value : `\${${name}}`;
+    return [{ value: base + rest, index: m.index, length: m[0].length }];
   });
+}
+
+function keyValues(fm, key) {
+  const re = new RegExp(
+    `^([ \\t]*(?:-[ \\t]*)?)(["']?)${key}\\2[ \\t]*:(.*)$`,
+    "gm"
+  );
+  const values = [];
+  for (const m of fm.matchAll(re)) {
+    const first = valueAfterColon(m[3]);
+    const rest = continuationLines(fm, m.index + m[0].length, m[1].length);
+    const v = scalarValue(
+      [...(first === null ? [] : [first]), ...rest].join("\n")
+    );
+    if (v) values.push({ value: v, index: m.index });
+  }
+  return values;
+}
+
+function urlValues(chunk) {
+  return [
+    ...[...chunk.matchAll(URL_RE)].map((m) => ({
+      value: m[0],
+      index: m.index,
+      length: m[0].length,
+    })),
+    ...templateUrls(chunk),
+  ].filter((u) => !BOILERPLATE_URL_RE.test(u.value));
 }
 
 function captureProtectedFields(fm, chunk = fm, { keys = true } = {}) {
   if (!fm && !chunk) return new Map();
   const map = new Map();
   for (const key of keys ? PROTECTED_KEYS : []) {
-    const re = new RegExp(
-      `^([ \\t]*(?:-[ \\t]*)?)(["']?)${key}\\2[ \\t]*:(.*)$`,
-      "gm"
-    );
-    const values = [];
-    for (const m of (fm || "").matchAll(re)) {
-      const first = valueAfterColon(m[3]);
-      const rest = continuationLines(fm, m.index + m[0].length, m[1].length);
-      const v = scalarValue(
-        [...(first === null ? [] : [first]), ...rest].join("\n")
-      );
-      if (v) values.push(v);
-    }
+    const values = keyValues(fm || "", key).map((v) => v.value);
     if (values.length) map.set(key, values);
   }
-  const urls = [
-    ...((chunk || "").match(URL_RE) || []),
-    ...templateUrls(chunk || ""),
-  ]
-    .map((x) => x.trim())
-    .filter((u) => !BOILERPLATE_URL_RE.test(u));
+  const urls = urlValues(chunk || "").map((u) => u.value);
   if (urls.length) map.set("__urls__", urls.sort());
 
   const ids = (chunk || "").match(EGOV_ID_RE) || [];
   if (ids.length) map.set("__egovIds__", [...ids].sort());
   return map;
 }
+
+function diffMaps(beforeM, afterM) {
+  const allKeys = new Set([...beforeM.keys(), ...afterM.keys()]);
+  const diffs = [];
+  for (const key of allKeys) {
+    const before = beforeM.get(key) ?? [];
+    const after = afterM.get(key) ?? [];
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      diffs.push({ key, before, after });
+    }
+  }
+  return diffs;
+}
+
+const KEY_LINE_RE = /^(["']?)([^\s"'#:]+)\1[ \t]*:(?:[ \t]+(.*))?$/;
+const NO_VALUE_RE = /^(?:[!&]\S*[ \t]*)?(?:#.*)?$/;
+
+function fmRows(fm) {
+  const rows = [];
+  const root = { count: 0 };
+  let path = [];
+  let text = null;
+  for (const m of fm.matchAll(/^([ \t]*)(-(?=[ \t]|$)[ \t]*)?(.*)$/gm)) {
+    const [, { length: indent }, dash = "", body] = m;
+    if (!dash && (!body || body.startsWith("#"))) continue;
+    if (text && indent > text.column) {
+      rows.push({ index: m.index, path, key: text.key, inText: true });
+      continue;
+    }
+    const inside = (p) =>
+      p.column < indent || (p.column === indent && dash && !p.item);
+    while (path.length && !inside(path.at(-1))) path = path.slice(0, -1);
+    if (dash) {
+      const n = ++(path.at(-1) ?? root).count;
+      path = [...path, { column: indent, item: true, name: `#${n}` }];
+    }
+    const [, , key, value = ""] = body.match(KEY_LINE_RE) ?? [];
+    const column = indent + dash.length;
+    rows.push({ index: m.index, path, key });
+    text = null;
+    if (key && NO_VALUE_RE.test(value))
+      path = [...path, { column, name: key, count: 0 }];
+    else if (body) text = { column, key };
+  }
+  return rows;
+}
+
+function rowAt(rows, index) {
+  let [low, high] = [0, rows.length];
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (rows[mid].index <= index) low = mid + 1;
+    else high = mid;
+  }
+  return rows[low - 1];
+}
+
+function fmNames(fm) {
+  const rows = fmRows(fm);
+  const titles = new Map();
+  for (const { value, index } of keyValues(fm, "title")) {
+    const { path, inText } = rowAt(rows, index) ?? {};
+    const item = path?.at(-1);
+    if (item?.item && !inText) titles.set(item, value);
+  }
+  return (index, key) => {
+    // コメントの中の URL は、どのキーの値でもない
+    const line = fm.slice(fm.lastIndexOf("\n", index - 1) + 1, index);
+    if (!key && /(?:^|[ \t])#/.test(line)) return { name: "" };
+    const { path = [], key: lineKey } = rowAt(rows, index) ?? {};
+    let numbered = false;
+    const names = path.map((p) => {
+      if (!p.item) return ` ${p.name}`;
+      const title = titles.get(p);
+      if (!title || key === "title") numbered = true;
+      return title && key !== "title" ? `「${title}」` : ` ${p.name}`;
+    });
+    const owner = names.join("").trim();
+    if (key) return { name: owner, numbered };
+    return { name: [owner, lineKey].filter(Boolean).join(" "), numbered };
+  };
+}
+
+function linkName(text, index) {
+  const line = text.lastIndexOf("\n", index - 1) + 1;
+  const before = text.slice(line, index);
+  if (before.endsWith("](")) {
+    let depth = 1;
+    let i = before.length - 2;
+    while (depth && --i >= 0)
+      depth += before[i] === "]" ? 1 : before[i] === "[" ? -1 : 0;
+    return depth ? "" : before.slice(i + 1, -2);
+  }
+  const name = text
+    .slice(Math.max(0, index - 200), index)
+    .match(/\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*["'`]?$/);
+  if (name) return name[1];
+  if (!/^[ \t]*[\w$]+:[ \t]*["'`]?$/.test(before)) return "";
+  const indent = before.search(/[^ \t]/);
+  const labels = [];
+  const label = /[ \t]*label:\s*(["'`])(.*)\1,?[ \t]*$/my;
+  const read = (from, to) => {
+    const at = text.slice(from, to).search(/\S/);
+    if (at < indent) return at < 0;
+    label.lastIndex = from;
+    const m = at === indent && label.exec(text);
+    if (m) labels.push(m[2]);
+    return true;
+  };
+  for (let end = line - 1; end > 0;) {
+    const start = text.lastIndexOf("\n", end - 1) + 1;
+    if (!read(start, end)) break;
+    end = start - 1;
+  }
+  for (let start = text.indexOf("\n", index) + 1; start > 0;) {
+    const end = text.indexOf("\n", start);
+    if (!read(start, end < 0 ? text.length : end)) break;
+    start = end + 1;
+  }
+  return labels.length === 1 ? labels[0] : "";
+}
+
+function namedValues(text, key, { keys }) {
+  const found = keys ? extractFrontmatter(text) : null;
+  const fm = found ?? (keys ? text : "");
+  const start = found === null ? 0 : text.indexOf(fm);
+  const nameInFm = fmNames(fm);
+  if (key !== "__urls__" && key !== "__egovIds__")
+    return keyValues(fm, key).map(({ value, index }) => ({
+      ...nameInFm(index, key),
+      value,
+    }));
+  const nameAt = (index) => {
+    const inFm =
+      index >= start && index < start + fm.length && nameInFm(index - start);
+    return inFm?.name ? inFm : { name: linkName(text, index) };
+  };
+  const urls = urlValues(text).sort((a, b) => a.index - b.index);
+  if (key === "__urls__")
+    return urls.map(({ value, index }) => ({ ...nameAt(index), value }));
+  let u = 0;
+  return [...text.matchAll(EGOV_ID_RE)].map(({ 0: value, index }) => {
+    while (u < urls.length && urls[u].index + urls[u].length <= index) u++;
+    const inUrl = urls[u]?.index <= index;
+    return { ...nameAt(inUrl ? urls[u].index : index), value };
+  });
+}
+
+function changedValues(before, after, opts) {
+  const capture = (text) => {
+    const fm = opts.keys ? extractFrontmatter(text) : null;
+    return captureProtectedFields(fm ?? text, text, opts);
+  };
+  return diffMaps(capture(before), capture(after)).map(({ key }) => {
+    let [x, y] = [before, after].map((text) => namedValues(text, key, opts));
+    if (key === "__urls__" || key === "__egovIds__") {
+      const shared = new Set();
+      for (const list of [x, y]) {
+        const seen = new Map();
+        for (const { name, value } of list)
+          if ((seen.get(name) ?? value) !== value) shared.add(name);
+          else seen.set(name, value);
+      }
+      const id = (v) =>
+        v.name && !shared.has(v.name)
+          ? JSON.stringify([v.name, v.value])
+          : null;
+      const minus = (a, b) => {
+        const rest = new Map();
+        for (const v of b) rest.set(id(v), (rest.get(id(v)) ?? 0) + 1);
+        return a.filter((v) => {
+          const n = rest.get(id(v)) ?? 0;
+          if (id(v) === null || n === 0) return true;
+          rest.set(id(v), n - 1);
+          return false;
+        });
+      };
+      [x, y] = [minus(x, y), minus(y, x)];
+    }
+    const show = (v) => (v.name ? `[${v.name}] ${v.value}` : v.value);
+    const numbered = [...x, ...y].some((v) => v.numbered);
+    return { key, before: x.map(show), after: y.map(show), numbered };
+  });
+}
+
+const valueLines = (side, values) =>
+  values.length > 1
+    ? [`    ${side}:`, ...values.map((v) => `      ${v}`)]
+    : [`    ${`${side}:`.padEnd(7)} ${values[0] ?? "∅"}`];
 
 // 控えの対象。法令は Edit 側の LAW_PATH_RE と同じ(直下の .md / .mdx)、ページは再帰
 const LAWS_DIR = "src/content/laws";
@@ -183,7 +392,7 @@ const CONTENT_WORD = String.raw`["']?[^\s"'|;&<>]*src\/(?:content\/laws|pages)`;
 // コンテンツ外の文字列リテラルと読めないときだけ書き換えの形とみなす。
 const INTERPRETER_RE = /\b(?:python3?|node|ruby|deno|bun)\b/;
 // 書き込み先が第 1 引数(open は第 2 引数が書き込みモードのときだけ。モードは 2 番目の捕獲)。
-// 量指定子を隣り合わせない — 重なると長い空白で 2 乗・3 乗になり、5 秒のタイムアウトで ask が消える。
+// 量指定子を隣り合わせない — 重なると長い空白で 2 乗・3 乗になり、判定が打ち切られる。
 // open は先読みで捕獲し `open(` だけを消費する(モードの文字列の中にある次の open( を飲み込まない)。
 const WRITE_TARGET_RES = [
   /\bopen\((?=([^,()]*),\s*(?:mode\s*=\s*)?["']([^"']*)["'])/g,
@@ -383,9 +592,11 @@ function looksLikeContentWrite(command, { pagesInScope = () => true } = {}) {
   );
 }
 
-function preAskReason(command) {
+function preAskReason(command, unjudged) {
   return [
-    "[bash-frontmatter-guard] This command may rewrite src/content/laws or src/pages.",
+    unjudged
+      ? `[bash-frontmatter-guard] Could not tell whether this command rewrites src/content/laws or src/pages (${unjudged}).`
+      : "[bash-frontmatter-guard] This command may rewrite src/content/laws or src/pages.",
     "Protected values (law titles, e-Gov URLs and law IDs, official explanation URLs,",
     "verification dates) are confirmed on Edit / Write; a Bash rewrite skips that check.",
     "Prefer the Edit tool, or check the official source before approving.",
@@ -402,7 +613,9 @@ function preAskReason(command) {
 const DEFAULT_STATE_DIR = path.join(os.tmpdir(), "edu-law-fm-guard");
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const STALE_MS = 24 * 60 * 60 * 1000;
-const MESSAGE_LIMIT = 9000;
+// Claude Code は、1 つの文が 1 万字を超えるとファイルに保存し、Claude には保存先のパスと先頭の
+// 2,000 字までを渡す(公式の hooks の文書、2026-12-28 確認)。保存先を読めば全部の値がある
+const MESSAGE_CAP = 10_000;
 
 /**
  * 照合する worktree の一覧。メインだけでなく `.claude/worktrees/*` などの
@@ -463,8 +676,8 @@ const readText = (abs) => {
  * (片方の checkout だけが古い・Bash がガード自身を更新した)に、変わっていない値が変わったと出る。
  * 同じ本文は 1 つだけ持つ(worktree はほとんどのファイルが同じ)。
  */
-function takeSnapshot(root) {
-  const { roots, warning } = listWorktrees(root);
+function takeSnapshot(root, listed = listWorktrees(root)) {
+  const { roots, warning } = listed;
   const files = {};
   const texts = new Map();
   const add = (abs) => {
@@ -490,16 +703,6 @@ function takeSnapshot(root) {
   };
 }
 
-/**
- * 1 ファイルの保護値。窓の取り方は Edit 側の Write 判定と同じ: 法令は frontmatter
- * (無ければ全文)から保護キー、全文から URL と法令 ID。ページは保護キーを見ない。
- */
-function fieldsOf(abs, text) {
-  const keys = LAW_FILE_RE.test(abs);
-  const fm = keys ? extractFrontmatter(text) : null;
-  return captureProtectedFields(fm ?? text, text, { keys });
-}
-
 /** 変化の一覧。消えたファイルは値の変化ではないので数えない。既存 worktree の新規ファイルは数える */
 function diffSnapshots(before, after) {
   const changes = [];
@@ -515,14 +718,10 @@ function diffSnapshots(before, after) {
         .sort((a, b) => b.length - a.length)[0];
       if (!owner || !before.worktrees.includes(owner)) continue;
     }
-    const prev = old === undefined ? new Map() : fieldsOf(abs, old);
-    const next = fieldsOf(abs, text);
-    for (const key of new Set([...prev.keys(), ...next.keys()])) {
-      const b = prev.get(key) ?? [];
-      const a = next.get(key) ?? [];
-      if (JSON.stringify(b) !== JSON.stringify(a))
-        changes.push({ file: abs, key, before: b, after: a });
-    }
+    // 法令は frontmatter(無ければ全文)から保護キー、全文から URL と法令 ID。ページは保護キーを見ない
+    const keys = LAW_FILE_RE.test(abs);
+    for (const c of changedValues(old ?? "", text, { keys }))
+      changes.push({ file: abs, ...c });
   }
   return changes;
 }
@@ -555,7 +754,7 @@ function snapshotPath(dir, input) {
   return path.join(dir, `${session}-${toolUse}.text.json`);
 }
 
-function saveSnapshot(dir, input, root, now) {
+function saveSnapshot(dir, input, root, now, worktrees, parentAlive) {
   const p = snapshotPath(dir, input);
   if (!p)
     return {
@@ -564,9 +763,10 @@ function saveSnapshot(dir, input, root, now) {
     };
   ensureStateDir(dir);
   removeStale(dir, now);
-  const { snapshot, warning } = takeSnapshot(root);
+  const { snapshot, warning } = takeSnapshot(root, worktrees());
   const body = JSON.stringify(snapshot);
-  const roots = snapshot.worktrees;
+  // hook が止められていれば、Bash はもう走っている。書き換えた後の本文を控えにしない
+  if (!parentAlive()) throw new Error("the hook was stopped");
   try {
     fs.writeFileSync(p, body, { flag: "wx", mode: 0o600 });
   } catch (e) {
@@ -575,7 +775,7 @@ function saveSnapshot(dir, input, root, now) {
     fs.writeFileSync(p, body, { flag: "wx", mode: 0o600 });
   }
   addTicket(p);
-  return { warning, roots };
+  return { warning };
 }
 
 // --- 控えの印 ------------------------------------------------------------
@@ -657,60 +857,30 @@ function loadSnapshot(dir, input) {
   return JSON.parse(body);
 }
 
-// 前後で違う値を、省略せずに出す(changedOnly は Edit 側の複製。理由と、変わっていない値が
-// 並ぶ場合も、向こうのコメントにある)
-function commonEnds(a, b) {
-  const shorter = Math.min(a.length, b.length);
-  let head = 0;
-  while (head < shorter && a[head] === b[head]) head++;
-  let tail = 0;
-  while (tail < shorter - head && a.at(-1 - tail) === b.at(-1 - tail)) tail++;
-  return { head, tail };
-}
-
-function changedOnly({ key, before, after }) {
-  if (key === "__urls__" || key === "__egovIds__") {
-    const minus = (a, b) => {
-      const rest = [...b];
-      return a.filter((v) => {
-        const i = rest.indexOf(v);
-        if (i >= 0) rest.splice(i, 1);
-        return i < 0;
-      });
-    };
-    return { before: minus(before, after), after: minus(after, before) };
-  }
-  if (before.length === after.length)
-    return {
-      before: before.filter((v, i) => v !== after[i]),
-      after: after.filter((v, i) => v !== before[i]),
-    };
-  const { head, tail } = commonEnds(before, after);
-  return {
-    before: before.slice(head, before.length - tail),
-    after: after.slice(head, after.length - tail),
-  };
-}
-
-const fmtValues = (arr) => (arr.length ? arr.join(" | ") : "∅");
-
 function describeChanges(changes, root) {
   const shown = (file) => {
     const rel = path.relative(root, file);
     return rel.startsWith("..") ? file : rel;
   };
-  // 件数とファイル一覧を先に出す。詳細が長くて切り詰められても、どこが変わったかは残る
+  // 件数とファイル一覧を先に出す。長くて先頭しか渡らないときも、どこが変わったかは伝わる
   const files = [...new Set(changes.map((c) => shown(c.file)))];
   const lines = [
-    `[bash-frontmatter-guard] ${changes.length} protected frontmatter value(s) changed in ${files.length} file(s) during this Bash command:`,
+    `[bash-frontmatter-guard] ${changes.length} protected frontmatter field(s) changed in ${files.length} file(s) during this Bash command:`,
     `  ${files.join(", ")}`,
     "",
   ];
+  if (changes.some((c) => c.before.length > 1 || c.after.length > 1)) {
+    lines.push(
+      "  Unchanged values may be listed too: compare before and after line by line."
+    );
+    if (changes.some((c) => c.numbered))
+      lines.push("  Item numbers (#N) shift when an item is added or removed.");
+    lines.push("");
+  }
   for (const c of changes) {
-    const { before, after } = changedOnly(c);
     lines.push(`  ${shown(c.file)} ${c.key}:`);
-    lines.push(`    before: ${fmtValues(before)}`);
-    lines.push(`    after:  ${fmtValues(after)}`);
+    lines.push(...valueLines("before", c.before));
+    lines.push(...valueLines("after", c.after));
   }
   lines.push(
     "",
@@ -721,12 +891,21 @@ function describeChanges(changes, root) {
   return lines.join("\n");
 }
 
-const clip = (s) =>
-  s.length > MESSAGE_LIMIT
-    ? s.slice(0, MESSAGE_LIMIT - 20) + "\n...(truncated)"
-    : s;
-
 const warn = (s) => `[bash-frontmatter-guard] ${s}`;
+// 照合できなかったことを伝える文には、どれにも次にすることを添える。git diff だけでは、commit・
+// stage した変更、新しいページ、別の worktree の変更が見えない
+const unchecked = (s) =>
+  warn(
+    `${s} After the command, check by hand: git status and git diff HEAD in every worktree, and the diff of any commit it made. Skip this only when the command cannot write files, such as the git commands above.`
+  );
+const notSnapshotted = (why) =>
+  unchecked(
+    `could not snapshot protected keys (${why}). Changes made by this command may go unreported.`
+  );
+const notVerified = (why) =>
+  unchecked(
+    `could not verify protected keys (${why}). Whether a protected value changed is unknown.`
+  );
 
 /**
  * 出力は 1 つの JSON にまとめる(行を分けると全体がパース失敗になり ask ごと消える)。
@@ -735,7 +914,9 @@ const warn = (s) => `[bash-frontmatter-guard] ${s}`;
  */
 function output(event, { ask, messages }) {
   const out = {};
-  const text = clip(messages.join("\n\n"));
+  let text = messages.join("\n\n");
+  if (text.length > MESSAGE_CAP)
+    text = `${warn("long message: read the saved file to see every value listed.")}\n${text}`;
   if (event === "PreToolUse") {
     if (ask)
       out.hookSpecificOutput = {
@@ -757,10 +938,14 @@ function output(event, { ask, messages }) {
  * `src/pages` への書き換えがこのリポに向いているか。コマンドがこのリポの worktree 名を含む・
  * cwd がこのリポのいずれかの worktree の中、のどちらか。判定できないときは向いているとみなす。
  */
-function pagesInScope(command, cwd, root, known) {
+function pagesInScope(
+  command,
+  cwd,
+  root,
+  worktrees = () => listWorktrees(root)
+) {
   if (!root) return true;
-  // 控えを取ったときの一覧があればそれを使う(git の起動を 1 回に抑え、hook の 5 秒に余裕を残す)
-  const roots = known ?? listWorktrees(root).roots;
+  const { roots } = worktrees();
   const real = (p) => {
     try {
       return fs.realpathSync(p).toLowerCase();
@@ -783,7 +968,7 @@ function pagesInScope(command, cwd, root, known) {
   });
 }
 
-function run(inputOrRaw, options = {}) {
+function bashInput(inputOrRaw) {
   let input;
   try {
     input =
@@ -793,12 +978,19 @@ function run(inputOrRaw, options = {}) {
           : {}
         : inputOrRaw || {};
   } catch {
-    return { exitCode: 0 };
+    return null;
   }
-  if (String(input?.tool_name || "") !== "Bash") return { exitCode: 0 };
+  if (String(input?.tool_name || "") !== "Bash") return null;
   const event = String(input?.hook_event_name || "");
-  if (!["PreToolUse", "PostToolUse", "PostToolUseFailure"].includes(event))
-    return { exitCode: 0 };
+  return ["PreToolUse", "PostToolUse", "PostToolUseFailure"].includes(event)
+    ? { input, event }
+    : null;
+}
+
+function run(inputOrRaw, options = {}) {
+  const target = bashInput(inputOrRaw);
+  if (!target) return { exitCode: 0 };
+  const { input, event } = target;
 
   const command = String(input?.tool_input?.command || "");
   const stateDir = options.stateDir ?? DEFAULT_STATE_DIR;
@@ -809,28 +1001,36 @@ function run(inputOrRaw, options = {}) {
     root = fs.realpathSync(options.root ?? path.resolve(__dirname, "..", ".."));
   } catch (e) {
     messages.push(
-      warn(`could not resolve the repository root (${e?.message || e}).`)
+      unchecked(`could not resolve the repository root (${e?.message || e}).`)
     );
   }
 
   if (event === "PreToolUse") {
-    let roots;
-    if (root) {
-      try {
-        const saved = saveSnapshot(stateDir, input, root, now);
-        roots = saved.roots;
-        if (saved.warning) messages.push(warn(saved.warning));
-      } catch (e) {
-        messages.push(
-          warn(`could not snapshot protected keys (${e?.message || e}).`)
-        );
-      }
-    }
+    // git の起動を 1 回に抑え、打ち切りまでの時間に余裕を残す
+    let listed;
+    const worktrees = () => (listed ??= listWorktrees(root));
     const ask = looksLikeContentWrite(command, {
-      pagesInScope: () => pagesInScope(command, input?.cwd, root, roots),
+      pagesInScope: () => pagesInScope(command, input?.cwd, root, worktrees),
     })
       ? preAskReason(command)
       : null;
+    // 判定を先に渡す。控えが終わらなくても、判定は残る
+    options.onJudged?.(ask);
+    if (root) {
+      try {
+        const saved = saveSnapshot(
+          stateDir,
+          input,
+          root,
+          now,
+          worktrees,
+          options.parentAlive ?? (() => true)
+        );
+        if (saved.warning) messages.push(unchecked(saved.warning));
+      } catch (e) {
+        messages.push(notSnapshotted(e?.message || e));
+      }
+    }
     return output(event, { ask, messages });
   }
 
@@ -839,27 +1039,100 @@ function run(inputOrRaw, options = {}) {
       const before = loadSnapshot(stateDir, input);
       if (!before) {
         messages.push(
-          warn(
+          unchecked(
             "no snapshot from PreToolUse; protected keys were not verified for this command."
           )
         );
       } else {
         const { snapshot: after, warning } = takeSnapshot(root);
-        if (warning) messages.push(warn(warning));
+        if (warning) messages.push(unchecked(warning));
         const changes = diffSnapshots(before, after);
         if (changes.length) messages.push(describeChanges(changes, root));
       }
     } catch (e) {
-      messages.push(
-        warn(`could not verify protected keys (${e?.message || e}).`)
-      );
+      messages.push(notVerified(e?.message || e));
     }
   }
   return output(event, { messages });
 }
 
+// 判定と照合は子プロセスで走らせる(理由は pre-edit-frontmatter-immutable.cjs の runGuarded と同じ)。
+// 終わらなければ、事後の照合と控えは「照合していない」と警告し、事前の判定は、対象のパスを
+// 含むコマンドにだけ確認を出す。子は 1 行目に判定、2 行目に出力を書く。
+const CHECK_TIMEOUT_MS = 3000;
+const CHECK_DEADLINE_MS = 4300;
+const CHECK_HEAP_MB = 512;
+// ディスパッチャが受け取れる 1MB(spawnSync の既定)より小さくする
+const CHECK_OUTPUT_BYTES = 1_000_000;
+
+const timeLeft = () => {
+  const left = Math.floor(CHECK_DEADLINE_MS - performance.now());
+  return Math.max(1, Math.min(CHECK_TIMEOUT_MS, left));
+};
+
+// 親だけが外から止められると、子を打ち切る相手がいなくなる。比べる処理の間はタイマーが動かない
+// ので、別のスレッドから止める
+function stopItself() {
+  new Worker(
+    `setTimeout(() => process.kill(process.pid, "SIGKILL"), ${CHECK_TIMEOUT_MS + 500})`,
+    { eval: true }
+  ).unref();
+}
+
+function runCheck(raw) {
+  // 控えの途中で止められても届くように、同期で書く
+  const onJudged = (ask) => fs.writeSync(1, JSON.stringify({ ask }) + "\n");
+  const parentAlive = () => process.ppid === Number(process.argv[3]);
+  const out = run(raw, { onJudged, parentAlive });
+  if (out.stdout) process.stdout.write(out.stdout);
+}
+
+function runGuarded(raw) {
+  const target = bashInput(raw);
+  if (!target) return { exitCode: 0 };
+  const { input, event } = target;
+  const res = spawnSync(
+    process.execPath,
+    [
+      `--max-old-space-size=${CHECK_HEAP_MB}`,
+      __filename,
+      "--check",
+      String(process.pid),
+    ],
+    {
+      input: raw,
+      encoding: "utf8",
+      timeout: timeLeft(),
+      killSignal: "SIGKILL",
+      maxBuffer: CHECK_OUTPUT_BYTES,
+    }
+  );
+  const pre = event === "PreToolUse";
+  const end = pre ? (res.stdout ?? "").indexOf("\n") : -1;
+  if (!res.error && res.status === 0)
+    return { exitCode: 0, stdout: res.stdout.slice(end + 1) };
+  const why = `the check did not finish: ${res.error?.code || res.signal || `exit ${res.status}`}`;
+  if (!pre)
+    return output(event, {
+      messages: [notVerified(why)],
+    });
+  const command = String(input?.tool_input?.command || "");
+  const judged = end >= 0;
+  const ask = judged
+    ? JSON.parse(res.stdout.slice(0, end)).ask
+    : CONTENT_PATH_RE.test(command)
+      ? preAskReason(command, why)
+      : null;
+  return output(event, {
+    ask,
+    messages: [notSnapshotted(why)],
+  });
+}
+
 module.exports = {
   run,
+  CHECK_TIMEOUT_MS,
+  CHECK_DEADLINE_MS,
   PROTECTED_KEYS,
   FRONTMATTER_RE,
   URL_RE,
@@ -872,28 +1145,31 @@ module.exports = {
   PAGES_DIR,
   extractFrontmatter,
   captureProtectedFields,
-  changedOnly,
+  changedValues,
   looksLikeContentWrite,
   pagesInScope,
   takeSnapshot,
 };
 
 if (require.main === module) {
+  if (process.argv[2] === "--check") stopItself();
   let data = "";
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (c) => {
     data += c;
   });
   process.stdin.on("end", () => {
+    // 子で落ちた例外は、終了コードで親に伝わる
+    if (process.argv[2] === "--check") return runCheck(data);
     let out;
     try {
-      out = run(data);
+      out = runGuarded(data);
     } catch (e) {
       // 何が起きても Bash を止めない(exit 2 は全 Bash の停止になる)。黙りもしない。
       out = {
         exitCode: 0,
         stdout: JSON.stringify({
-          systemMessage: warn(
+          systemMessage: unchecked(
             `crashed; nothing was verified (${e?.message || e}).`
           ),
         }),

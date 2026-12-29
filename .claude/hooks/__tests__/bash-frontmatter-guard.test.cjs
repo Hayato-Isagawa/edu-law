@@ -105,18 +105,25 @@ test("保護値の抽出が実データ全件で Edit 側ガードと一致す�
   }
 });
 
-test("変わった値の選び方が Edit 側ガードと一致し、長い URL を省略しない", () => {
-  for (const [key, before, after] of [
-    ["__urls__", ["a", "b", "c"], ["b", "c", "d"]],
-    ["__egovIds__", ["a", "a"], ["a"]],
-    ["url", ["a", "b", "c"], ["x", "b", "y"]],
-    ["title", ["a", "b"], ["a", "x", "b"]],
-    ["title", ["a"], ["a", "a"]],
-  ])
-    assert.deepEqual(
-      guard.changedOnly({ key, before, after }),
-      editGuard.changedOnly({ key, before, after })
-    );
+test("画面に出す値と名前の決め方が Edit 側ガードと一致する", () => {
+  // 名前の決め方は実データに無い書き方もあるので、関数の中身も比べる(コメントを除く)
+  const [edit, bash] = [
+    ["pre-edit-frontmatter-immutable.cjs", "// 値を確かめられないこと。"],
+    ["bash-frontmatter-guard.cjs", "// 控えの対象。"],
+  ].map(([name, end]) => {
+    const src = fs.readFileSync(path.join(__dirname, "..", name), "utf8");
+    const [from, to] = [
+      src.indexOf("function extractFrontmatter("),
+      src.indexOf(end),
+    ];
+    assert.ok(from > 0 && to > from, name);
+    return src
+      .slice(from, to)
+      .split("\n")
+      .filter((line) => line.trim() && !/^\s*\/\//.test(line));
+  });
+  assert.ok(edit.length > 200, `比較が ${edit.length} 行しかない`);
+  assert.deepEqual(bash, edit);
 });
 
 test("require するのは node の組み込みだけ", () => {
@@ -206,9 +213,27 @@ function makeRepo() {
   return { root, stateDir };
 }
 
+const HOOK = path.join(__dirname, "..", "bash-frontmatter-guard.cjs");
+// 打ち切りの時間だけを延ばした写し。時間を見ないテストが、遅い機体で時間切れに化けて赤に
+// なるのを防ぐ
+const patient = (src) => {
+  const out = src
+    .replace("CHECK_TIMEOUT_MS = 3000", "CHECK_TIMEOUT_MS = 60_000")
+    .replace("CHECK_DEADLINE_MS = 4300", "CHECK_DEADLINE_MS = 60_000")
+    .replace("timeout: 2000", "timeout: 60_000");
+  assert.equal(out.match(/60_000/g)?.length, 3);
+  return out;
+};
+const requireCopy = (change) => {
+  const copy = path.join(tmp("bash-fm-copy-"), "guard.cjs");
+  fs.writeFileSync(copy, change(fs.readFileSync(HOOK, "utf8")));
+  return require(copy);
+};
+let inProcess;
+
 // cwd に null を渡すとペイロードから cwd を省く
 const call = (ctx, event, command, toolUseId = "toolu_01", cwd = ctx.root) =>
-  guard.run(
+  (inProcess ??= requireCopy(patient)).run(
     JSON.stringify({
       hook_event_name: event,
       session_id: "sess-1",
@@ -220,6 +245,9 @@ const call = (ctx, event, command, toolUseId = "toolu_01", cwd = ctx.root) =>
     { root: ctx.root, stateDir: ctx.stateDir }
   );
 
+// 照合できなかったことを伝える文に、次にすることが付いているか
+const HAND =
+  /After the command, check by hand: git status and git diff HEAD in every worktree, and the diff of any commit it made\./;
 const parsed = (out) => (out.stdout ? JSON.parse(out.stdout) : {});
 const decisionOf = (out) => parsed(out).hookSpecificOutput?.permissionDecision;
 
@@ -304,7 +332,7 @@ test("Pre: 判定の境界(引用符の中の改行・open の空白と mode・�
 });
 
 test("Pre: 長いコマンドでも判定が線形時間で終わる", () => {
-  // settings.json の `timeout: 5`(秒)を超えると kill され、ask が出ない。
+  // 3 秒で終わらないと打ち切られ、読むだけのコマンドにも「判定できない」と確認が出る。
   // 正規表現の量指定子が重なると、sed + 空白 40k 字で 2.8 秒(2 乗)、
   // open( + 空白 2k 字で 4.3 秒(3 乗)かかっていた。
   // 3 乗の形は 64k 字だと数十分かかり、赤にならずに固まる。先に小さい入力で落とす
@@ -468,7 +496,7 @@ test("Post: worktree の中の書き換えと、既存 worktree の新規ファ�
 
 test("Post: Bash で作った worktree のファイルは変化に数えず、同時の本物の変化は出す", () => {
   // メインは `.claude/worktrees/*` の接頭辞でもある。前方一致で帰属を決めると、新しい
-  // worktree の全ファイルがメインの新規ファイルに化け、本物の変化が切り詰めの外に落ちる
+  // worktree の全ファイルがメインの新規ファイルに化け、本物の変化が先頭から離れて読まれない
   const ctx = makeRepo();
   const out = roundTrip(ctx, () => {
     git(
@@ -485,7 +513,7 @@ test("Post: Bash で作った worktree のファイルは変化に数えず、�
   const context = out.hookSpecificOutput?.additionalContext ?? "";
   assert.match(
     context,
-    /^\[bash-frontmatter-guard\] 1 protected frontmatter value\(s\) changed in 1 file\(s\)/
+    /^\[bash-frontmatter-guard\] 1 protected frontmatter field\(s\) changed in 1 file\(s\)/
   );
   assert.match(context, /^  src\/content\/laws\/x\.md lastVerified:$/m);
   assert.doesNotMatch(context, /worktrees\/new/);
@@ -536,10 +564,62 @@ test("Post: 定数で組んだ長い URL の書き換えを、前後で違う値
   const out = roundTrip(ctx, () => rewrite(ctx, P, "a_1", "a_2"));
   assert.ok(
     out.systemMessage.includes(
-      `__urls__:\n    before: ${base}/a_1.pdf\n    after:  ${base}/a_2.pdf\n`
+      `__urls__:\n    before: [u] ${base}/a_1.pdf\n    after:  [u] ${base}/a_2.pdf\n`
     ),
     out.systemMessage
   );
+});
+
+test("Post: 値の増減と一緒に別の値が変わっても、項目の名前つきで全部出す", () => {
+  const ctx = makeRepo();
+  const E = "officialExplanations";
+  const two = BODY.replace(
+    "/a\n",
+    '/a\n    publishedAt: "a"\n  - title: 通知\n    url: https://www.mext.go.jp/n\n'
+  );
+  fs.writeFileSync(path.join(ctx.root, X), two);
+  const out = roundTrip(ctx, () => {
+    rewrite(ctx, X, 'publishedAt: "a"', 'publishedAt: "b"');
+    rewrite(ctx, X, "jp/n\n", 'jp/n\n    publishedAt: "a"\n');
+  });
+  assert.ok(
+    out.systemMessage.includes(
+      `publishedAt:\n    before: [${E}「解説」] a\n    after:\n      [${E}「解説」] b\n      [${E}「通知」] a\n`
+    ),
+    out.systemMessage
+  );
+});
+
+test("Post: 1 万字を超える知らせも全部の値を出し、先頭で保存先を読むように伝える", () => {
+  const ctx = makeRepo();
+  const urls = (host) =>
+    `---\norder: 1\n---\n${Array.from({ length: 300 }, (_, i) => `[${i}](https://${host}/${i})`).join("\n")}\n`;
+  fs.writeFileSync(path.join(ctx.root, X), urls("a.go.jp"));
+  const out = roundTrip(ctx, () =>
+    fs.writeFileSync(path.join(ctx.root, X), urls("b.go.jp"))
+  );
+  const text = out.systemMessage;
+  assert.ok(text.length > 10_000);
+  assert.match(text, /^.*long message: read the saved file.*\n.*1 protected/);
+  assert.match(text, /\[299\] https:\/\/a\.go\.jp\/299\n/);
+  assert.match(text, /\[299\] https:\/\/b\.go\.jp\/299\n/);
+  assert.equal(out.hookSpecificOutput.additionalContext, text);
+});
+
+test("Post: ちょうど 1 万字の知らせには、保存先を読む案内を付けない", () => {
+  const post = (n) => {
+    const ctx = makeRepo();
+    fs.writeFileSync(path.join(ctx.root, X), "---\ntitle: a\n---\n");
+    return roundTrip(ctx, () =>
+      fs.writeFileSync(
+        path.join(ctx.root, X),
+        `---\ntitle: ${"b".repeat(n)}\n---\n`
+      )
+    ).systemMessage;
+  };
+  const rest = 10_000 - post(1).length + 1;
+  assert.equal(post(rest).length, 10_000);
+  assert.match(post(rest + 1), /^.*long message:/);
 });
 
 test("Pre: src/pages への書き換えは、このリポに向いたときだけ ask する", () => {
@@ -674,24 +754,20 @@ test("Pre が 1 本で Post が 2 本なら、2 本目は照合できなかっ�
 // 片方の checkout だけが古いとき(同時に走る)と、git pull などがガード自身を更新したとき
 // (Pre と Post で版が違う)に、抽出の違いを値の変化と取り違えない。本物の変化は知らせる
 test("Pre と Post で抽出の違う版が走っても、本物の変化だけを知らせる", () => {
-  const other = path.join(tmp("bash-fm-other-"), "guard.cjs");
-  const src = fs.readFileSync(
-    path.join(__dirname, "..", "bash-frontmatter-guard.cjs"),
-    "utf8"
+  const current = requireCopy(patient);
+  const old = requireCopy((src) =>
+    patient(src).replace(
+      "const EGOV_ID_RE = /\\b\\d{3}",
+      "const EGOV_ID_RE = /\\b\\d{9}"
+    )
   );
-  const changed = src.replace(
-    "const EGOV_ID_RE = /\\b\\d{3}",
-    "const EGOV_ID_RE = /\\b\\d{9}"
-  );
-  assert.notEqual(changed, src);
-  fs.writeFileSync(other, changed);
-  const old = require(other);
+  assert.notEqual(old.EGOV_ID_RE.source, current.EGOV_ID_RE.source);
   for (const [pre, post] of [
-    [[old], [guard]],
-    [[guard], [old]],
+    [[old], [current]],
+    [[current], [old]],
     [
-      [old, guard],
-      [guard, old],
+      [old, current],
+      [current, old],
     ],
   ])
     for (const edited of [false, true]) {
@@ -824,7 +900,7 @@ test("Pre: 1 日より古い控えの残骸を消す(権限拒否では Post が
 
 // --- 時間予算と CLI 配線 --------------------------------------------------
 //
-// settings.json の `timeout: 5`(秒)を超えると kill され、stdout が出ない = 素通りする。
+// 3 秒で終わらないと打ち切られ、「照合していない」という警告になる。
 // Pre と Post はそれぞれ全 worktree の全コンテンツを読むので、実データで測る。
 
 test("実データの控えが 500ms に収まる", () => {
@@ -850,7 +926,6 @@ test("実データの控えが 500ms に収まる", () => {
   );
 });
 
-const HOOK = path.join(__dirname, "..", "bash-frontmatter-guard.cjs");
 const runCli = (payload) =>
   spawnSync(process.execPath, [HOOK], { input: payload, encoding: "utf8" });
 
@@ -869,4 +944,447 @@ test("CLI: 書き換えの形の Bash で ask を stdout に出し、壊れた�
   );
   assert.equal(runCli("{not json").status, 0);
   assert.equal(runCli("").status, 0);
+});
+
+// 判定と照合は子プロセスで走る。打ち切られるか落ちても、Bash は止めず、黙りもしない。
+/** このガードを置いた一時リポで、本番と同じ CLI を走らせる */
+function cliRepo(change = (src) => src) {
+  const { root } = makeRepo();
+  const hook = path.join(root, ".claude/hooks/guard.cjs");
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, change(fs.readFileSync(HOOK, "utf8")));
+  const TMPDIR = tmp("bash-fm-tmp-");
+  const cli = (event, command) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [hook], {
+        stdio: ["pipe", "pipe", "inherit"],
+        env: { ...process.env, TMPDIR },
+      });
+      const started = Date.now();
+      let stdout = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (c) => (stdout += c));
+      child.on("close", (status) =>
+        resolve({ status, ms: Date.now() - started, ...parsed({ stdout }) })
+      );
+      child.stdin.end(
+        JSON.stringify({
+          hook_event_name: event,
+          session_id: "sess-1",
+          tool_use_id: "toolu_01",
+          tool_name: "Bash",
+          tool_input: { command },
+          cwd: root,
+        })
+      );
+    });
+  return {
+    root,
+    hook,
+    TMPDIR,
+    cli,
+    state: path.join(TMPDIR, "edu-law-fm-guard"),
+  };
+}
+
+test("Post: 値が 2 つ以上並ぶときだけ、変わっていない値も並ぶと断る", () => {
+  const post = (from, to) => {
+    const ctx = makeRepo();
+    fs.writeFileSync(
+      path.join(ctx.root, X),
+      "---\norder: 1\nx:\n  - url: a\n  - url: b\n---\n"
+    );
+    call(ctx, "PreToolUse", "true");
+    rewrite(ctx, X, from, to);
+    return parsed(call(ctx, "PostToolUse", "true")).systemMessage;
+  };
+  const note = /Unchanged values may be listed too/;
+  assert.match(post("url: b", "url: c"), note);
+  assert.doesNotMatch(post("order: 1", "order: 2"), note);
+});
+
+test("Post: 断りは、片側だけ・一部の項目だけで値が並ぶときも出し、番号の断りは番号があるときだけ出す", () => {
+  const notes = (from, to) => {
+    const ctx = makeRepo();
+    fs.writeFileSync(path.join(ctx.root, X), from);
+    call(ctx, "PreToolUse", "true");
+    fs.writeFileSync(path.join(ctx.root, X), to);
+    const text = parsed(call(ctx, "PostToolUse", "true")).systemMessage;
+    return [/Unchanged values may be listed/, /Item numbers \(#N\) shift/].map(
+      (re) => re.test(text)
+    );
+  };
+  const one = "---\norder: 1\nx:\n  - url: a\n---\n";
+  const two = one.replace("  - url: a\n", "$&  - url: b\n");
+  assert.deepEqual(notes(one, two), [true, true]);
+  assert.deepEqual(notes(two, one), [true, true]);
+  assert.deepEqual(notes(one, one.replace("url: a", "url: b")), [false, false]);
+  // order は値が 1 つ、url は 2 つ並ぶ
+  assert.deepEqual(notes(one, two.replace("order: 1", "order: 2")), [
+    true,
+    true,
+  ]);
+  // 名前で呼べる項目だけなら、番号の断りは出さない
+  const both =
+    "---\nx:\n  - title: 甲\n    url: a\n  - title: 乙\n    url: b\n---\n";
+  assert.deepEqual(notes(both, both.replace("url: b", "url: c")), [
+    true,
+    false,
+  ]);
+  // title 自身は番号で呼ぶ
+  assert.deepEqual(notes(both, both.replace("乙", "丙")), [true, true]);
+  // 番号が前後の片側だけにある・番号ではない `#1`・`]` の後ろの番号(Edit 側の同じテストと同じ)
+  const named = both.replace("  - title: 乙\n    url: b\n", "");
+  const more = named.replace("    url: a\n", "$&  - url: b\n");
+  assert.deepEqual(notes(named, more), [true, true]);
+  assert.deepEqual(notes(more, named), [true, true]);
+  for (const [from, numbered] of [
+    [both.replace("甲", "甲 #1"), false],
+    [both.replace("url: a", "url: /#1"), false],
+    [both.replace("甲", "[甲]").replace("url: b", "s:\n      - url: b"), true],
+  ])
+    assert.deepEqual(
+      notes(from, from.replace("url: b", "url: c")),
+      [true, numbered],
+      from
+    );
+});
+
+test("照合できなかったことを伝える文には、どれにも次にすることが付く", () => {
+  const ctx = makeRepo();
+  const said = (out, why) => {
+    assert.match(parsed(out).systemMessage, why);
+    assert.match(parsed(out).systemMessage, HAND);
+  };
+  said(call(ctx, "PostToolUse", "true"), /no snapshot from PreToolUse/);
+  said(call(ctx, "PreToolUse", "true", "../x"), /not snapshotted/);
+  const lost = { root: path.join(ctx.root, "無い"), stateDir: ctx.stateDir };
+  for (const event of ["PreToolUse", "PostToolUse"])
+    said(call(lost, event, "true", "toolu_01", ctx.root), /could not resolve/);
+  const PATH = process.env.PATH;
+  process.env.PATH = "/無い";
+  try {
+    for (const event of ["PreToolUse", "PostToolUse"])
+      said(call(ctx, event, "true"), /git worktree list failed/);
+  } finally {
+    process.env.PATH = PATH;
+  }
+  call(ctx, "PreToolUse", "true");
+  fs.writeFileSync(
+    path.join(ctx.stateDir, "sess-1-toolu_01.text.json"),
+    "壊れた控え"
+  );
+  said(call(ctx, "PostToolUse", "true"), /could not verify protected keys/);
+  fs.chmodSync(ctx.stateDir, 0o755);
+  said(call(ctx, "PreToolUse", "true"), /could not snapshot protected keys/);
+  // 親が例外で落ちたとき
+  said(runCli('{"tool_name":{"toString":1}}'), /crashed; nothing was verified/);
+});
+
+test("CLI: 控えと照合が子プロセスを通っても、日本語の値が壊れずに届く", async () => {
+  const ctx = cliRepo(patient);
+  const [a, b] = ["教育・", "学校・"].map((s) => s.repeat(20_000));
+  fs.writeFileSync(path.join(ctx.root, X), `---\ntitle: ${a}\n---\n`);
+  const pre = await ctx.cli("PreToolUse", `sed -i '' s/a/b/ ${X}`);
+  assert.equal(pre.hookSpecificOutput.permissionDecision, "ask");
+  assert.equal(pre.systemMessage, undefined);
+  rewrite(ctx, X, a, b);
+  const post = await ctx.cli("PostToolUse", "true");
+  assert.ok(
+    post.systemMessage.includes(`title:\n    before: ${a}\n    after:  ${b}\n`)
+  );
+  assert.deepEqual(fs.readdirSync(ctx.state), []);
+});
+
+test("CLI: 照合が終わらない・落ちるときは、照合していないことを両方へ出す", async () => {
+  const urls = (host, n) =>
+    `---\norder: 1\n---\n${`[${"k".repeat(1000)}](https://${host}/)\n`.repeat(n)}`;
+  await Promise.all(
+    [
+      [
+        "PostToolUse",
+        "ETIMEDOUT",
+        BODY,
+        `---${"\n".repeat(200_000)}order: 2\n`,
+      ],
+      ["PostToolUseFailure", "ENOBUFS", urls("a", 600), urls("b", 600)],
+    ].map(async ([event, why, before, after]) => {
+      const ctx = cliRepo(patient);
+      fs.writeFileSync(path.join(ctx.root, X), before);
+      assert.deepEqual(Object.keys(await ctx.cli("PreToolUse", "true")), [
+        "status",
+        "ms",
+      ]);
+      fs.writeFileSync(path.join(ctx.root, X), after);
+      // 時間切れだけは、本物の時間で見る
+      const inTime = why === "ETIMEDOUT";
+      if (inTime) fs.copyFileSync(HOOK, ctx.hook);
+      const out = await ctx.cli(event, "true");
+      const want = `could not verify protected keys (the check did not finish: ${why}`;
+      assert.equal(out.status, 0, why);
+      assert.ok(out.systemMessage.includes(want), out.systemMessage);
+      assert.match(out.systemMessage, /is unknown\./);
+      assert.match(out.systemMessage, HAND);
+      assert.equal(out.hookSpecificOutput.hookEventName, event);
+      assert.equal(out.hookSpecificOutput.additionalContext, out.systemMessage);
+      // settings.json の `timeout: 5`(秒)を超えると、知らせる前に hook ごと止められる
+      if (inTime) assert.ok(out.ms < 5000, `${why}: ${out.ms}ms`);
+    })
+  );
+  assert.ok(guard.CHECK_TIMEOUT_MS <= 3000);
+  assert.ok(guard.CHECK_DEADLINE_MS <= 4300);
+});
+
+// メモリ不足は signal で終わる(本物で落とさない理由は、Edit 側の同じテストのコメントにある)
+test("CLI: 照合が signal で落ちたときも、照合していないことを知らせる", async () => {
+  const { cli } = cliRepo((src) =>
+    patient(src).replace(
+      "function runCheck(",
+      'process.argv[2] === "--check" && process.kill(process.pid, "SIGTERM");\n$&'
+    )
+  );
+  const out = await cli("PostToolUse", "true");
+  assert.match(
+    out.systemMessage,
+    /could not verify .*did not finish: SIGTERM\)/
+  );
+});
+
+const SLOW_COMMAND = `cat ${X} ${"-tee ".repeat(180_000)}`;
+
+test("CLI: 打ち切りは、hook の起動が遅れた分だけ早める", async () => {
+  // 残り時間を使い切った状態を作る(理由は Edit 側の同じテストのコメントにある)
+  const { cli } = cliRepo((src) =>
+    src
+      .replace("CHECK_DEADLINE_MS = 4300", "CHECK_DEADLINE_MS = 1000")
+      .replace(
+        "if (require.main === module) {",
+        "$& if (process.argv[2] !== '--check') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);"
+      )
+  );
+  const [pre, post] = await Promise.all([
+    cli("PreToolUse", `cat ${X}`),
+    cli("PostToolUse", "true"),
+  ]);
+  assert.match(
+    pre.hookSpecificOutput?.permissionDecisionReason ?? "",
+    /Could not tell .*did not finish: ETIMEDOUT/
+  );
+  assert.match(post.systemMessage, /could not verify .*ETIMEDOUT/);
+});
+
+test("CLI: 照合に渡す時間は、起動から 4.3 秒までの残りで、3 秒を超えない", () => {
+  // 時計を止め、子を起こす代わりに、渡された打ち切りの時間を出す写し
+  for (const [ms, want] of [
+    [0, "3000"],
+    [2300, "2000"],
+    [4400, "1"],
+  ]) {
+    const { hook } = cliRepo((src) =>
+      src.replace(
+        '"use strict";',
+        `$&
+performance.now = () => ${ms};
+require("node:child_process").spawnSync = (_cmd, _args, { timeout }) => ({ status: 0, stdout: String(timeout), stderr: "" });`
+      )
+    );
+    const res = spawnSync(process.execPath, [hook], {
+      input: JSON.stringify({
+        tool_name: "Bash",
+        hook_event_name: "PostToolUse",
+      }),
+      encoding: "utf8",
+    });
+    assert.equal(res.stdout, want);
+  }
+});
+
+test("CLI: 親が止められた後の子は、控えを書かず、自分で止まる", () => {
+  const check = (change, command, seed) => {
+    const ctx = cliRepo(change);
+    const saved = path.join(ctx.state, "sess-1-toolu_01.text.json");
+    if (seed) {
+      fs.mkdirSync(ctx.state, { mode: 0o700 });
+      fs.writeFileSync(saved, seed);
+    }
+    // 1 は親の番号と一致しない(親が止められて引き取られた後と同じ)
+    const res = spawnSync(process.execPath, [ctx.hook, "--check", "1"], {
+      input: JSON.stringify({
+        hook_event_name: "PreToolUse",
+        session_id: "sess-1",
+        tool_use_id: "toolu_01",
+        tool_name: "Bash",
+        tool_input: { command },
+        cwd: ctx.root,
+      }),
+      encoding: "utf8",
+      timeout: 30_000,
+      env: { ...process.env, TMPDIR: ctx.TMPDIR },
+    });
+    return { res, saved };
+  };
+  const { res, saved } = check(patient, "true");
+  assert.match(res.stdout, /could not snapshot.*the hook was stopped/);
+  assert.equal(fs.existsSync(saved), false);
+  // 二重に走ったもう 1 本が書いた控えも、上書きしない
+  assert.equal(
+    fs.readFileSync(check(patient, "true", "先の控え").saved, "utf8"),
+    "先の控え"
+  );
+  const slow = check(
+    (src) => src.replace("CHECK_TIMEOUT_MS = 3000", "CHECK_TIMEOUT_MS = 100"),
+    SLOW_COMMAND
+  ).res;
+  assert.equal(slow.error, undefined);
+  assert.equal(slow.signal, "SIGKILL");
+});
+
+test("CLI: 子が自分で止まる時間は、入力を待つ hook には掛からない", async () => {
+  const { hook } = cliRepo((src) =>
+    src.replace("CHECK_TIMEOUT_MS = 3000", "CHECK_TIMEOUT_MS = 100")
+  );
+  const child = spawn(process.execPath, [hook], {
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  const exited = new Promise((resolve) =>
+    child.on("exit", (status, signal) => resolve({ status, signal }))
+  );
+  // 子は 0.6 秒で自分を止める。hook はその後に届いた入力も読む
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  child.stdin.on("error", () => {});
+  child.stdin.end("{}");
+  assert.deepEqual(await exited, { status: 0, signal: null });
+});
+
+test("CLI: 控えを読んでいる途中で親が止められたら、書き換えた後の本文を控えにしない", async () => {
+  const ctx = cliRepo(patient);
+  // 名前付きパイプで、子を法令の読み込みの途中に留める
+  const law = path.join(ctx.root, X);
+  fs.rmSync(law);
+  assert.equal(spawnSync("mkfifo", [law]).status, 0);
+  // hook の代わりに sh を親にすると、親を止めた後も、子の stdout が閉じるのを待てる
+  const parent = spawn(
+    "sh",
+    ["-c", '"$0" "$1" --check $$; :', process.execPath, ctx.hook],
+    {
+      stdio: ["pipe", "pipe", "inherit"],
+      env: { ...process.env, TMPDIR: ctx.TMPDIR },
+    }
+  );
+  let stdout = "";
+  parent.stdout.on("data", (c) => (stdout += c));
+  const [exited, closed] = ["exit", "close"].map(
+    (event) => new Promise((resolve) => parent.on(event, resolve))
+  );
+  parent.stdin.end(
+    JSON.stringify({
+      hook_event_name: "PreToolUse",
+      session_id: "sess-1",
+      tool_use_id: "toolu_01",
+      tool_name: "Bash",
+      tool_input: { command: "true" },
+      cwd: ctx.root,
+    })
+  );
+  // 読み手が開くまで、書き手は開けない(ENXIO)
+  let pipe;
+  for (let i = 0; pipe === undefined && i < 600; i++) {
+    try {
+      pipe = fs.openSync(law, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+    } catch (e) {
+      assert.equal(e.code, "ENXIO");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  assert.ok(pipe, `子が法令を開かない: ${stdout}`);
+  parent.kill("SIGKILL");
+  await exited;
+  fs.writeSync(pipe, BODY.replace("order: 11", "order: 999"));
+  fs.closeSync(pipe);
+  await closed;
+  assert.match(stdout, /could not snapshot.*the hook was stopped/);
+  assert.deepEqual(fs.readdirSync(ctx.state), []);
+});
+
+test("CLI: 事前の判定が終わらないときは、対象のパスを含むコマンドにだけ確認を出す", async () => {
+  const { cli } = cliRepo();
+  const slow = await cli("PreToolUse", SLOW_COMMAND);
+  assert.equal(slow.status, 0);
+  assert.equal(slow.hookSpecificOutput?.permissionDecision, "ask");
+  assert.match(
+    slow.hookSpecificOutput.permissionDecisionReason,
+    /Could not tell .*did not finish: ETIMEDOUT/
+  );
+  assert.ok(slow.ms < 5000, `${slow.ms}ms`);
+
+  // 子が判定の前に必ず打ち切られる写しで、パスの有無を比べる
+  const dead = cliRepo((src) => {
+    const cut = src.replace("CHECK_TIMEOUT_MS = 3000", "CHECK_TIMEOUT_MS = 1");
+    assert.notEqual(cut, src);
+    return cut;
+  });
+  for (const [command, want] of [
+    [`cat ${X}`, "ask"],
+    [`cat ${P}`, "ask"],
+    ["cat docs/x.md", undefined],
+  ]) {
+    const out = await dead.cli("PreToolUse", command);
+    assert.equal(out.hookSpecificOutput?.permissionDecision, want, command);
+    assert.match(out.systemMessage, /could not snapshot/, command);
+  }
+
+  // 子を起こせないとき
+  const unborn = await cliRepo((src) =>
+    src.replace("    process.execPath,\n", '    "/無い/node",\n')
+  ).cli("PreToolUse", `cat ${X}`);
+  assert.match(
+    unborn.hookSpecificOutput?.permissionDecisionReason ?? "",
+    /Could not tell .*did not finish: ENOENT/
+  );
+
+  // 判定が例外で落ちたとき
+  const thrown = await cliRepo((src) =>
+    patient(src).replace(
+      "function splitSegments(command) {",
+      "$& throw new Error();"
+    )
+  ).cli("PreToolUse", `cat ${X}`);
+  assert.match(
+    thrown.hookSpecificOutput.permissionDecisionReason,
+    /Could not tell .*did not finish: exit 1/
+  );
+});
+
+test("CLI: 控えだけが終わらないときは、判定を残して、控えていないことを警告する", async () => {
+  // 名前付きパイプは、書き手が居ないと読み込みが終わらない
+  const stuck = async (command, change) => {
+    const ctx = cliRepo(change);
+    fs.rmSync(path.join(ctx.root, X));
+    const res = spawnSync("mkfifo", [path.join(ctx.root, X)]);
+    assert.equal(res.status, 0);
+    return ctx.cli("PreToolUse", command);
+  };
+  // 判定が届く前に打ち切られないように、判定を見る側は時間を延ばす
+  const longer = (src) =>
+    src
+      .replace("CHECK_TIMEOUT_MS = 3000", "CHECK_TIMEOUT_MS = 8000")
+      .replace("CHECK_DEADLINE_MS = 4300", "CHECK_DEADLINE_MS = 9000");
+  const [write, read, inTime] = await Promise.all([
+    stuck(`sed -i '' s/a/b/ ${X}`, longer),
+    stuck(`cat ${X}`, longer),
+    stuck(`cat ${X}`),
+  ]);
+  for (const out of [write, read, inTime]) {
+    assert.match(
+      out.systemMessage,
+      /could not snapshot.*ETIMEDOUT.*may go unreported\./
+    );
+    assert.match(out.systemMessage, HAND);
+  }
+  assert.ok(inTime.ms < 5000, `${inTime.ms}ms`);
+  assert.match(
+    write.hookSpecificOutput.permissionDecisionReason,
+    /This command may rewrite/
+  );
+  assert.equal(read.hookSpecificOutput, undefined);
 });
