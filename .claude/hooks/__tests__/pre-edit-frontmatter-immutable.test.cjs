@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -15,6 +15,8 @@ const {
   LAW_PATH_RE,
   PAGE_PATH_RE,
   targetKind,
+  CHECK_TIMEOUT_MS,
+  CHECK_DEADLINE_MS,
 } = require("../pre-edit-frontmatter-immutable.cjs");
 
 const LAW_PATH = "src/content/laws/basic-act-on-education.md";
@@ -517,9 +519,16 @@ const DATE = "2026-09-18";
 const onPage = (oldStr, newStr, extra) =>
   run(editOf(place(LAW_PATH, PAGE), oldStr, newStr, extra));
 
+// 値が 1 つなら `before:` の行に、2 つ以上(配列で渡す)なら 1 行に 1 つずつ出る
+const side = (name, v) =>
+  Array.isArray(v)
+    ? `    ${name}:\n${v.map((x) => `      ${x}\n`).join("")}`
+    : `    ${`${name}:`.padEnd(7)} ${v}\n`;
 const changes = (reason, key, before, after) =>
   assert.ok(
-    reason.includes(`  ${key}:\n    before: ${before}\n    after:  ${after}\n`),
+    reason.includes(
+      `  ${key}:\n${side("before", before)}${side("after", after)}`
+    ),
     reason
   );
 
@@ -536,7 +545,12 @@ test("部分置換: lastVerified の日付だけでも発火する", () => {
 
 test("部分置換: 法令 ID の末尾だけでも発火する", () => {
   const reason = reasonOf(onPage("0120/\nofficial", "0121/\nofficial"));
-  changes(reason, "e-Gov law IDs", "418AC0000000120", "418AC0000000121");
+  changes(
+    reason,
+    "e-Gov law IDs",
+    "[eGovUrl] 418AC0000000120",
+    "[eGovUrl] 418AC0000000121"
+  );
   assert.match(reason, /^  eGovUrl:$/m);
 });
 
@@ -572,8 +586,8 @@ test("replace_all: 複数箇所を全部当てて比べる", () => {
   changes(
     reason,
     "e-Gov law IDs",
-    "418AC0000000120 | 418AC0000000120",
-    "418AC0000000121 | 418AC0000000121"
+    ["[eGovUrl] 418AC0000000120", "[教育基本法 全文] 418AC0000000120"],
+    ["[eGovUrl] 418AC0000000121", "[教育基本法 全文] 418AC0000000121"]
   );
   assert.ok(!onPage("教育の", "きょういくの", { replace_all: true }).stdout);
 });
@@ -678,8 +692,8 @@ test("行の移動: 値の並びが変わらなければ黙り、変われば発
   changes(
     reasonOf(run(editOf(p, "- url: b\n- url: c", "- url: c\n- url: b"))),
     "url",
-    "b | c",
-    "c | b"
+    ["[#1] a", "[#2] b", "[#3] c"],
+    ["[#1] a", "[#2] c", "[#3] b"]
   );
 });
 
@@ -815,12 +829,18 @@ test("MultiEdit: 2 つのリンク先の入れ替えで発火する", () => {
       )
     );
   const [a, b] = ["322AC0000000026", "418AC0000000120"];
-  const both = new RegExp(
-    `law IDs:\n    before: ${a}\n    after:  ${b}\n    before: ${b}\n    after:  ${a}\n`
-  );
+  // 1 件ずつの変化を順に出す。名前を決められない ID は、変わっていないものも並ぶ
+  const both =
+    side("before", [a, b]) +
+    side("after", [b, b]) +
+    side("before", [b, b]) +
+    side("after", [b, a]);
   const body = `甲 ${a}\n乙 ${b}\n`;
-  assert.match(swap(LAW_PATH, `---\norder: 1\n---\n${body}`, a, b), both);
-  assert.match(swap(GUIDE, body, a, b), both);
+  for (const reason of [
+    swap(LAW_PATH, `---\norder: 1\n---\n${body}`, a, b),
+    swap(GUIDE, body, a, b),
+  ])
+    assert.ok(reason.includes(`law IDs:\n${both}`), reason);
 });
 
 test("Edit / MultiEdit での新規作成は、足した値の確認を出す", () => {
@@ -868,18 +888,23 @@ test("ガイド: `${定数}/…` で組んだ URL の差し替えで発火する
     run(editOf(place(GUIDE, page), oldStr, newStr));
   const urls = "urls (whole file)";
   const x = "https://www.cfa.go.jp/x";
-  changes(reasonOf(on("a_16", "a_46")), urls, `${x}/a_16.pdf`, `${x}/a_46.pdf`);
+  changes(
+    reasonOf(on("a_16", "a_46")),
+    urls,
+    `[a] ${x}/a_16.pdf`,
+    `[a] ${x}/a_46.pdf`
+  );
   changes(
     reasonOf(on("#guideline", "#leaflet")),
     urls,
-    `${x}#guideline`,
-    `${x}#leaflet`
+    `[b] ${x}#guideline`,
+    `[b] ${x}#leaflet`
   );
   changes(
     reasonOf(on("/e.pdf", "/f.pdf")),
     urls,
-    "${imported}/e.pdf",
-    "${imported}/f.pdf"
+    "[e] ${imported}/e.pdf",
+    "[e] ${imported}/f.pdf"
   );
   assert.ok(!on("}/guides/", "}/laws/").stdout, "自サイトの URL");
   assert.ok(!on("${slug}/", "${id}/").stdout, "自サイトのパス");
@@ -887,8 +912,8 @@ test("ガイド: `${定数}/…` で組んだ URL の差し替えで発火する
   changes(
     reasonOf(on("/g.pdf", "/h.pdf")),
     urls,
-    "${mixed}/g.pdf",
-    "${mixed}/h.pdf"
+    "[g] ${mixed}/g.pdf",
+    "[g] ${mixed}/h.pdf"
   );
 });
 
@@ -919,19 +944,20 @@ test("ガイド: URL かどうかを決められない定数は、`${名前}/…
     'const base = "www.cfa.go.jp";',
     'const base: string = "/laws";',
     "const base = `https://${host}`;",
-  ])
-    changes(
-      reasonOf(on(defs)),
-      "urls (whole file)",
-      "${base}/a_1.pdf",
-      "${base}/a_2.pdf"
-    );
+  ]) {
+    // 再代入の URL には名前が無いので、変わっていなくても並ぶ
+    const show = (n) => {
+      const own = `[a] \${base}/a_${n}.pdf`;
+      return /^base = /m.test(defs) ? [url, own] : own;
+    };
+    changes(reasonOf(on(defs)), "urls (whole file)", show(1), show(2));
+  }
   for (const scheme of ["http", "https"])
     changes(
       reasonOf(on(`const base = "${scheme}://www.mext.go.jp";`)),
       "urls (whole file)",
-      `${scheme}://www.mext.go.jp/a_1.pdf`,
-      `${scheme}://www.mext.go.jp/a_2.pdf`
+      `[a] ${scheme}://www.mext.go.jp/a_1.pdf`,
+      `[a] ${scheme}://www.mext.go.jp/a_2.pdf`
     );
   for (const defs of ['const base = "/laws/x";', "const base = `/laws/${s}`;"])
     assert.ok(!on(defs).stdout, defs);
@@ -953,16 +979,21 @@ test("ガイド: `$` を含む名前の定数と、大文字の `HTTPS://` も�
     on('const $k = "/www.cfa.go.jp";', 'const $k = "//www.cfa.go.jp";', "$k"),
     "urls (whole file)",
     "∅",
-    "${$k}/a.pdf"
+    "[a] ${$k}/a.pdf"
   );
   const pair = (a, b) =>
     `const k1 = "HTTPS://${a}";\nconst k2 = "HTTPS://${b}";`;
   const [a, b] = ["www.cfa.go.jp", "www.mext.go.jp"];
+  const shown = (x, y) => [
+    `[k1] HTTPS://${x}`,
+    `[k2] HTTPS://${y}`,
+    `[a] HTTPS://${x}/a.pdf`,
+  ];
   changes(
     on(pair(a, b), pair(b, a), "k1"),
     "urls (whole file)",
-    `HTTPS://${a}/a.pdf`,
-    `HTTPS://${b}/a.pdf`
+    shown(a, b),
+    shown(b, a)
   );
 });
 
@@ -971,13 +1002,19 @@ test("YAML: 次の行へ続く値・コロンの前の空白・引用符つき�
     '---\ntitle: 教育基本法\nlist:\n  - title: 解説\n    url: /a\nlastVerified: "2026-01-01"\n---\n';
   const on = (oldStr, newStr) =>
     reasonOf(run(editOf(place(LAW_PATH, law), oldStr, newStr)));
+  const item = "[list #1] 解説";
   changes(
     on("基本法\n", "基本法\n\n  施行令\n"),
     "title",
-    "教育基本法",
-    "教育基本法 施行令"
+    ["教育基本法", item],
+    ["教育基本法 施行令", item]
   );
-  changes(on("解説\n", "解説\n      追補\n"), "title", "解説", "解説 追補");
+  changes(
+    on("解説\n", "解説\n      追補\n"),
+    "title",
+    ["教育基本法", item],
+    ["教育基本法", `${item} 追補`]
+  );
   changes(
     on("list:", 'publishedAt : "2020-01-01"\nlist:'),
     "publishedAt",
@@ -990,8 +1027,13 @@ test("YAML: 次の行へ続く値・コロンの前の空白・引用符つき�
     "∅",
     "2020-01-01"
   );
-  changes(on("解説", '解説"'), "title", "解説", '解説"');
-  changes(on("解説", '"解説'), "title", "解説", '"解説');
+  for (const v of ['解説"', '"解説'])
+    changes(
+      on("解説", v),
+      "title",
+      ["教育基本法", item],
+      ["教育基本法", `[list #1] ${v}`]
+    );
   assert.match(
     on(
       'lastVerified: "2026-01-01"',
@@ -1175,40 +1217,493 @@ test("frontmatter が壊れた法令では、変わっていない値を足し�
     reasonOf(run(editOf(p, "本文", "---\n本文"))),
     /Protected fields changed/
   );
+  changes(reasonOf(run(editOf(p, "title: a", "title: b"))), "title", "a", "b");
 });
 
-test("理由文: 1 件の変化・離れた 2 件の変化・1 件の追加で、変わっていない値を並べない", () => {
-  const reason = reasonOf(onPage("about/1354049.htm", "about/1354050.htm"));
-  assert.match(reason, /1354049[^]*1354050/);
-  assert.doesNotMatch(reason, /kihon\/index\.htm/);
-  assert.doesNotMatch(reasonOf(onPage("index.htm", "top.htm")), /1354049/);
-
-  // 並べ替えると位置がずれる集合でも、差だけを出す
-  const ids = ["111AC0000000001", "222AC0000000002", "333AC0000000003"];
-  const p = place(GUIDE, ids.map((i) => `https://a.go.jp/${i}`).join("\n"));
-  const moved = reasonOf(run(editOf(p, ids[0], "444AC0000000004")));
-  changes(moved, "e-Gov law IDs", ids[0], "444AC0000000004");
+// 変わった値だけを選ぶと、値が増減したときに、どれが変わったのかを取り違える(#482)
+test("理由文: 変わったキーの値を、属する項目の名前つきで全部出す", () => {
+  const url = "https://www.mext.go.jp/b_menu/kihon";
+  const E = "officialExplanations";
   changes(
-    moved,
+    reasonOf(onPage("about/1354049.htm", "about/1354050.htm")),
+    "url",
+    [
+      `[${E}「資料室」] ${url}/index.htm`,
+      `[${E}「規定の概要」] ${url}/about/1354049.htm`,
+    ],
+    [
+      `[${E}「資料室」] ${url}/index.htm`,
+      `[${E}「規定の概要」] ${url}/about/1354050.htm`,
+    ]
+  );
+  // 1 つ目の日付を変え、元の日付を持つ値を別の項目に足す
+  const dated = PAGE.replace(
+    "index.htm\n",
+    'index.htm\n    publishedAt: "a"\n'
+  );
+  const p = place(LAW_PATH, dated);
+  const moved = dated
+    .replace('"a"', '"b"')
+    .replace("1354049.htm\n", '1354049.htm\n    publishedAt: "a"\n');
+  changes(
+    reasonOf(run(editOf(p, dated, moved))),
+    "publishedAt",
+    `[${E}「資料室」] a`,
+    [`[${E}「資料室」] b`, `[${E}「規定の概要」] a`]
+  );
+  // title 自身には何番目かを付ける
+  changes(
+    reasonOf(onPage("規定の概要", "概要")),
+    "title",
+    ["教育基本法", `[${E} #1] 資料室`, `[${E} #2] 規定の概要`],
+    ["教育基本法", `[${E} #1] 資料室`, `[${E} #2] 概要`]
+  );
+});
+
+test("理由文: ファイル全体の URL と法令 ID は、名前と値の組が前後で同じものだけを省く", () => {
+  const urls = "urls (whole file)";
+  const [a, b] = ["https://a.go.jp/1", "https://a.go.jp/2"];
+  const on = (file, text, to) => {
+    const reason = reasonOf(run(editOf(place(file, text), text, to)));
+    return (before, after) => changes(reason, urls, before, after);
+  };
+  const law = (body) => `---\norder: 1\n---\n${body}\n`;
+  // 甲の URL を変え、元の URL を持つ乙を足す。変わっていない丙は省く
+  const keep = "[丙](https://c.go.jp/)";
+  on(
+    LAW_PATH,
+    law(`[甲](${a}) ${keep}`),
+    law(`[甲](${b}) [乙 [1]](${a}) ${keep}`)
+  )(`[甲] ${a}`, [`[甲] ${b}`, `[乙 [1]] ${a}`]);
+  // 同じ名前と値の組が増えたら、増えた分を出す
+  on(
+    LAW_PATH,
+    law(`[甲](${a})`),
+    law(`[甲](${a}) [甲](${a})`)
+  )("∅", `[甲] ${a}`);
+  // 同じ組が前後に 2 つずつあれば、2 つとも省く
+  on(
+    LAW_PATH,
+    law(`[甲](${a}) [甲](${a}) ${keep}`),
+    law(`[甲](${a}) [甲](${a}) [丙](${b})`)
+  )("[丙] https://c.go.jp/", `[丙] ${b}`);
+  // 名前を決められないものは、変わっていなくても出す
+  on(
+    LAW_PATH,
+    law(`${a} [甲](${a})`),
+    law(`${a} [甲](${b})`)
+  )([a, `[甲] ${a}`], [a, `[甲] ${b}`]);
+  // ページは、同じ並びにある label で呼ぶ
+  const link = (label, url) =>
+    `  {\n    label:${label},\n    p: {\n      label: "内側",\n    },\n    url: "${url}",\n  },\n`;
+  on(
+    GUIDE,
+    link(' "甲"', a) + link(' "丙"', a),
+    link(' "甲"', b) + link('\n      "乙"', a) + link(' "丙"', a)
+  )(`[甲] ${a}`, [`[甲] ${b}`, `[乙] ${a}`]);
+  // label が後ろにあるときも同じ。並びに 2 つあれば決めない
+  const tail = (url, more = "") =>
+    `  {\n    url: "${url}",\n    label: "甲",\n${more}  },\n`;
+  on(GUIDE, tail(a), tail(b))(`[甲] ${a}`, `[甲] ${b}`);
+  const twice = '    label: "乙",\n';
+  on(GUIDE, tail(a, twice), tail(b, twice))(a, b);
+});
+
+test("理由文: 同じ名前で値の違うリンクは、変わっていないものも省かない", () => {
+  const u = (n) => `https://a.go.jp/${n}`;
+  const urls = (file, from, to, before, after) =>
+    changes(
+      reasonOf(run(editOf(place(file, from), from, to))),
+      "urls (whole file)",
+      before,
+      after
+    );
+  const pdf = (x, y) =>
+    `---\norder: 1\n---\n[PDF](${u(x)}) [PDF](${u(y)}) [他](${u(9)})\n`;
+  const at = (...ns) => ns.map((n) => `[PDF] ${u(n)}`);
+  urls(LAW_PATH, pdf(1, 2), pdf(2, 3), at(1, 2), at(2, 3));
+  // 片側だけで値が分かれるとき(同じ 2 本の一方を変える・その逆)
+  urls(LAW_PATH, pdf(1, 1), pdf(2, 1), at(1, 1), at(2, 1));
+  urls(LAW_PATH, pdf(2, 1), pdf(1, 1), at(2, 1), at(1, 1));
+});
+
+test("理由文: frontmatter のコメントの中の URL に、キーの名前を付けない", () => {
+  const u = (n) => `https://a.go.jp/${n}`;
+  for (const [fm, name] of [
+    [`eGovUrl: x\n# 旧: ${u(1)}`, ""],
+    [`eGovUrl: x # 旧: ${u(1)}`, ""],
+    [`a:\n  - title: 甲\n    b: x\n  # ${u(1)}\n  - title: 乙`, ""],
+    [`note: ${u(1)}`, "[note] "],
+    [`note: x\t# 旧: ${u(1)}`, ""],
+    [`note: x#${u(1)}`, "[note] "],
+    // YAML のコメントの前の空白は、空白とタブだけ
+    [`note: x\u3000# ${u(1)}`, "[note] "],
+    // frontmatter の先頭が CR でも、後ろの # の行の URL に名前を付けない(前にキーの行があると付く)
+    [`\r# ${u(1)}`, ""],
+  ]) {
+    const text = `---\n${fm}\n---\n`;
+    changes(
+      reasonOf(run(editOf(place(LAW_PATH, text), u(1), u(2)))),
+      "urls (whole file)",
+      name + u(1),
+      name + u(2)
+    );
+  }
+});
+
+test("理由文: ページのリンクの名前は、決められるときだけ付ける", () => {
+  const u = (n) => `https://a.go.jp/${n}`;
+  const page = (...lines) => lines.join("\n") + "\n";
+  const urls = (from, to, before, after, file = GUIDE) =>
+    changes(
+      reasonOf(run(editOf(place(file, from), from, to))),
+      "urls (whole file)",
+      before,
+      after
+    );
+  const swap = (from, before, after, file) =>
+    urls(from, from.replaceAll(u(1), u(2)), before, after, file);
+  // `キー: ` の行でない URL は、近くの label で呼ばない
+  const loose = page("  {", '    label: "甲",', `    see ${u(1)}`);
+  urls(loose, loose + `    x ${u(9)}\n`, u(1), [u(1), u(9)]);
+  // 括弧の対応が取れないリンク
+  const broken = `---\norder: 1\n---\n甲 ](${u(1)})\n`;
+  urls(
+    broken,
+    `${broken}乙 [z](${u(2)})\n`,
+    u(1),
+    [u(1), `[z] ${u(2)}`],
+    LAW_PATH
+  );
+  // ページの行は、キーに見えても frontmatter のキーとして読まない
+  swap(`注: ${u(1)}\n`, u(1), u(2));
+  swap(`---\n注: ${u(1)}\n---\n`, u(1), u(2));
+  // 空行を挟む label・長い定数名
+  swap(
+    page("  {", '    label: "甲",', "", `    url: "${u(1)}",`, "  },"),
+    `[甲] ${u(1)}`,
+    `[甲] ${u(2)}`
+  );
+  const long = "n".repeat(80);
+  swap(
+    `const ${long} =\n  "${u(1)}";\n`,
+    `[${long}] ${u(1)}`,
+    `[${long}] ${u(2)}`
+  );
+  // 閉じ引用符が違う・後ろに式が続く label は読まない
+  for (const label of [`"甲'`, '"甲" + x'])
+    swap(
+      page("  {", `    label: ${label},`, `    url: "${u(1)}",`, "  },"),
+      u(1),
+      u(2)
+    );
+  // 字下げの浅い行の先にある label は、別の並びのもの
+  swap(
+    page(
+      "const a = {",
+      '  label: "甲",',
+      "};",
+      "const b = {",
+      `  url: "${u(1)}",`,
+      "};"
+    ),
+    u(1),
+    u(2)
+  );
+  // 並びが、ファイルの先頭の空行や最後の行まで続く
+  swap(`\n  url: "${u(1)}",\n`, u(1), u(2));
+  swap(
+    page('  label: "甲",', `  url: "${u(1)}",`),
+    `[甲] ${u(1)}`,
+    `[甲] ${u(2)}`
+  );
+  // 開始の区切りの後ろに空白があっても、位置がずれない
+  swap(
+    `---${" ".repeat(40)}\na:\n  url: ${u(1)}\nb:\n  url: x\n---\n`,
+    `[a url] ${u(1)}`,
+    `[a url] ${u(2)}`,
+    LAW_PATH
+  );
+});
+
+// 名前を読める書き方と、読まない書き方の一覧。名前の読み取りを変えるときは、ここに足す
+test("理由文: 名前を読む書き方の一覧", () => {
+  const [a, b] = ["https://a.go.jp/1", "https://a.go.jp/2"];
+  const named = (file, text, key, [from, to], name, edit = [from, to]) => {
+    const tag = name && `[${name}] `;
+    // 閉じのバッククォートは、値の一部として出る
+    const tail = text.match(/`https:[^`]*(`[;,])/)?.[1] ?? "";
+    changes(
+      reasonOf(run(editOf(place(file, text), text, text.replace(...edit)))),
+      key,
+      tag + from + tail,
+      tag + to + tail
+    );
+  };
+  // frontmatter の親のキー
+  for (const [parent, name] of [
+    ["x:", "x"],
+    ["x\t:", "x"],
+    ["'x':", "x"],
+    ['"x":', "x"],
+    ["x:  # c", "x"],
+    ["x:\t# c", "x"],
+    ["x: #", "x"],
+    ["x: &a", "x"],
+    ["x: ! # c", "x"],
+    ["x: !!map\t# c", "x"],
+    // 空白・引用符・`#`・`:` を含むキーは読まない
+    ["甲 x:", ""],
+    ['x"y:', ""],
+    ["x'y:", ""],
+    ["x#y:", ""],
+    ["x:y:", ""],
+    ["'x:", ""],
+  ])
+    named(LAW_PATH, `---\n${parent}\n  url: 1\n---\n`, "url", ["1", "2"], name);
+  // リストの `-` の後ろのタブと、タブの字下げ
+  for (const [fm, name] of [
+    ["x:\n  -\ttitle: 甲\n  \turl: 1", "x「甲」"],
+    ["x:\n\t- title: 甲\n\t  url: 1", "x「甲」"],
+    // 値の無いキーの後ろの空白と、入れ子のリスト
+    ["x: \n  - y: \n      - url: 1", "x #1 y #1"],
+  ])
+    named(LAW_PATH, `---\n${fm}\n---\n`, "url", ["1", "2"], name);
+  named(
+    LAW_PATH,
+    `---\nx:\n  -\ty: ${a}\n---\n`,
     "urls (whole file)",
-    `https://a.go.jp/${ids[0]}`,
-    "https://a.go.jp/444AC0000000004"
+    [a, b],
+    "x #1 y"
   );
+  // 定数で組む URL は、定数の値が `https:` か `http:` で始まるときだけ、値に直して出す
+  for (const [base, path, url] of [
+    ["https:", "//a.go.jp/1", a],
+    ["甲http:", "/1", "${k}/1"],
+    ["https", "/1", "${k}/1"],
+  ])
+    named(
+      GUIDE,
+      `const k = "${base}";\nconst x = \`\${k}${path}\`;\n`,
+      "urls (whole file)",
+      [url, url.replace(/1$/, "2")],
+      "x",
+      [path, path.replace(/1$/, "2")]
+    );
+  // ページの定数
+  for (const [line, name] of [
+    [`const _x = "${a}";`, "_x"],
+    [`const $x = '${a}';`, "$x"],
+    [`const x="${a}";`, "x"],
+    [`const X$y = "${a}";`, "X$y"],
+    [`const ${"x".repeat(150)} = "${a}";`, "x".repeat(150)],
+    [`const  x  =  \`${a}\`;`, "x"],
+    [`const x = ${a}`, "x"],
+    [`myconst x = "${a}";`, ""],
+    [`const 1x = "${a}";`, ""],
+  ])
+    named(GUIDE, `${line}\n`, "urls (whole file)", [a, b], name);
+  // ページの label と、その並びにある URL
+  for (const [label, url, name] of [
+    ['  label: "甲",', `  url: "${a}",`, "甲"],
+    ["  label: '甲'", `  url: '${a}'`, "甲"],
+    ["  label:`甲`", `  url:\`${a}\`,`, "甲"],
+    ['\tlabel: "甲",\t', `\turl:\t"${a}",`, "甲"],
+    ['  label: "甲",', `  $url: "${a}",`, "甲"],
+    ['  label: "甲",', `  url: ${a}`, "甲"],
+    ['label: "甲", ', `url: "${a}",`, "甲"],
+    // 1 行に続く書き方と、値の途中の URL は読まない
+    ['  label: "甲",', `  x, url: "${a}",`, ""],
+    ['  label: "甲",', `  url: "x ${a}",`, ""],
+    ['  label: "",\n  label: "甲",', `  url: "${a}",`, ""],
+  ])
+    for (const lines of [
+      [label, url],
+      [url, label],
+    ])
+      named(
+        GUIDE,
+        `{\n${lines.join("\n")}\n}\n`,
+        "urls (whole file)",
+        [a, b],
+        name
+      );
+});
 
-  // 離れた 2 件の変化は、間の変わっていない値を挟まない。同じ値を増やしたときは増えた分だけ
-  const law = place(LAW_PATH, "---\n- url: a\n- url: b\n- url: c\n---\n");
-  changes(
-    reasonOf(run(write(law, "---\n- url: x\n- url: b\n- url: y\n---\n"))),
-    "url",
-    "a | c",
-    "x | y"
+test("理由文: 法令 ID は、入っている URL の名前で呼び、URL の外なら自分の場所で呼ぶ", () => {
+  const ids = (from, before, after, file = GUIDE) =>
+    changes(
+      reasonOf(
+        run(editOf(place(file, from), "418AC0000000120", "418AC0000000121"))
+      ),
+      "e-Gov law IDs",
+      before,
+      after
+    );
+  // 定数で組む URL の後に、普通の URL がある
+  ids(
+    'const base = "https://laws.e-gov.go.jp";\nconst p = `${base}/law/418AC0000000120`;\nconst q = "https://a.go.jp/1";\n',
+    "[p] 418AC0000000120",
+    "[p] 418AC0000000121"
   );
-  changes(
-    reasonOf(run(editOf(law, "- url: c", "- url: c\n- url: c"))),
-    "url",
-    "∅",
-    "c"
+  // 最初の URL の中・frontmatter の区切りの無い法令・コメントの次の行
+  ids(
+    'const q = "https://a.go.jp/418AC0000000120";\n',
+    "[q] 418AC0000000120",
+    "[q] 418AC0000000121"
   );
+  for (const [open, close] of [
+    ["", ""],
+    ["---\na: # c\n", "---\n"],
+  ])
+    ids(
+      `${open}418AC0000000120: x\n${close}`,
+      "[418AC0000000120] 418AC0000000120",
+      "[418AC0000000121] 418AC0000000121",
+      LAW_PATH
+    );
+  // frontmatter の最初の行のキーが ID
+  ids(
+    "---\n418AC0000000120: x\n---\n",
+    "[418AC0000000120] 418AC0000000120",
+    "[418AC0000000121] 418AC0000000121",
+    LAW_PATH
+  );
+  ids(
+    '文 418AC0000000120\nconst q = "https://a.go.jp/1";\n',
+    "418AC0000000120",
+    "418AC0000000121"
+  );
+});
+
+test("理由文: 値が 2 つ以上並ぶときだけ、変わっていない値も並ぶと断る", () => {
+  const note = /変わっていない値も並ぶことがある/;
+  assert.match(reasonOf(onPage("about/1354049.htm", "about/1.htm")), note);
+  assert.doesNotMatch(reasonOf(onPage(DATE, "2099-01-01")), note);
+});
+
+test("理由文: 断りは、片側だけ・一部の編集だけで値が並ぶときも出し、番号の断りは番号があるときだけ出す", () => {
+  const one = "---\norder: 1\nx:\n  - url: a\n---\n";
+  const two = one.replace("  - url: a\n", "$&  - url: b\n");
+  const named = one.replace("  - url: a\n", "  - title: 甲\n    url: a\n");
+  const notes = (from, tool_name, tool_input) => {
+    const reason = reasonOf(
+      run({
+        tool_name,
+        tool_input: { file_path: place(LAW_PATH, from), ...tool_input },
+      })
+    );
+    return [/変わっていない値も並ぶ/, /番号\(#N\)がずれる/].map((re) =>
+      re.test(reason)
+    );
+  };
+  const write = (from, to) => notes(from, "Write", { content: to });
+  assert.deepEqual(write(one, two), [true, true]);
+  assert.deepEqual(write(two, one), [true, true]);
+  assert.deepEqual(write(one, one.replace("url: a", "url: b")), [false, false]);
+  // 1 件目の編集では値が 1 つ、2 件目では 2 つ並ぶ
+  assert.deepEqual(
+    notes(one, "MultiEdit", {
+      edits: [
+        { old_string: "order: 1", new_string: "order: 2" },
+        { old_string: "  - url: a\n", new_string: "  - url: a\n  - url: b\n" },
+      ],
+    }),
+    [true, true]
+  );
+  // 同じキーで、1 件目の編集では 1 つ、2 件目では 2 つ並ぶ
+  assert.deepEqual(
+    notes(one, "MultiEdit", {
+      edits: [
+        { old_string: "url: a", new_string: "url: c" },
+        { old_string: "  - url: c\n", new_string: "  - url: c\n  - url: b\n" },
+      ],
+    }),
+    [true, true]
+  );
+  // 名前で呼べる項目だけなら、番号の断りは出さない
+  const both = named.replace("    url: a\n", "$&  - title: 乙\n    url: b\n");
+  assert.deepEqual(write(both, both.replace("url: b", "url: c")), [
+    true,
+    false,
+  ]);
+  // title 自身は番号で呼ぶ
+  assert.deepEqual(write(both, both.replace("乙", "丙")), [true, true]);
+  // 番号が、2 件目の編集だけにある
+  assert.deepEqual(
+    notes(both, "MultiEdit", {
+      edits: [
+        { old_string: "url: b", new_string: "url: c" },
+        { old_string: "url: c\n", new_string: "url: c\n  - url: d\n" },
+      ],
+    }),
+    [true, true]
+  );
+  // 番号が、前後の片側だけにある
+  const more = named.replace("    url: a\n", "$&  - url: b\n");
+  assert.deepEqual(write(named, more), [true, true]);
+  assert.deepEqual(write(more, named), [true, true]);
+  // 名前や値の中の `#1` は番号ではない。名前の中の `]` の後ろにある番号は番号
+  for (const [from, to, numbered] of [
+    [both.replace("甲", "甲 #1"), "url: c", false],
+    [both.replace("url: a", "url: /#1"), "url: c", false],
+    [
+      both.replace("甲", "[甲]").replace("url: b", "s:\n      - url: b"),
+      "url: c",
+      true,
+    ],
+    [`${both}[#1 甲](https://a.go.jp/)\n`, "url: https://b.go.jp/", false],
+  ])
+    assert.deepEqual(
+      write(from, from.replace("url: b", to)),
+      [true, numbered],
+      from
+    );
+});
+
+test("理由文: 項目の名前は、字下げとリストの形から決め、文字列の中の行には釣られない", () => {
+  const E = "officialExplanations";
+  const url = (fm) => {
+    const text = `---\n${fm}\n---\n`;
+    const p = place(LAW_PATH, text);
+    const reason = reasonOf(
+      run(editOf(p, text, text.replaceAll("url: a", "url: b")))
+    );
+    return reason
+      .match(/^  url:\n    before: *\n?([^]*?)    after:/m)[1]
+      .trim();
+  };
+  for (const [fm, want] of [
+    // `- ` が親のキーと同じ列にある・親にコメントやタグが付く・リストの後の浅いキー
+    [`${E}:\n  - title: 一\n    b: x # c\r    url: a`, `[${E}「一」] a`],
+    [`${E}:\n- title: 一\n  url: a`, `[${E}「一」] a`],
+    [`${E}: # c\n  - title: 一\n    url: a`, `[${E}「一」] a`],
+    [`${E}: !!seq\n  - title: 一\n    url: a`, `[${E}「一」] a`],
+    [`"${E}" :\n  -\n    title: 一\n    url: a`, `[${E}「一」] a`],
+    [`${E}:\n  - title: 一\nurl: a`, "a"],
+    [`x:\n  y: 1\nz:\n  url: a`, "[z] a"],
+    // title が後ろにある・無い・空・コメントや空行を挟む
+    [`${E}:\n  - url: a\n    title: 一`, `[${E}「一」] a`],
+    [`${E}:\n  - x: 1\n  - url: a`, `[${E} #2] a`],
+    [`${E}:\n  - title:\n    url: a`, `[${E} #1] a`],
+    [`${E}:\n  - title: 一\n# c\n\n    url: a`, `[${E}「一」] a`],
+    // 前の項目の深いキーが、次の項目の親にならない
+    [`${E}:\n  - sub:\n      x: 1\n  - url: a`, `[${E} #2] a`],
+    // 番号は親ごとに数える・`-` の後ろに空白が無ければ項目ではない
+    [`x:\n  - a: 1\n  - a: 2\ny:\n  - url: a`, "[y #1] a"],
+    [`x:\n  -a:\n    url: a`, "[x -a] a"],
+    // 入れ子の項目の title は、外の項目の名前にしない
+    [
+      `${E}:\n  - sub:\n      title: 内\n    url: a\n    more:\n      - title: 二\n        url: a`,
+      `[${E} #1] a\n      [${E} #1 more「二」] a`,
+    ],
+    // 複数行の文字列の中の行
+    [
+      `${E}:\n  - x: |\n      title: 偽\n      other:\n    url: a`,
+      `[${E} #1] a`,
+    ],
+  ])
+    assert.equal(url(fm), want, fm);
 });
 
 // --- 理由文 ---------------------------------------------------------------
@@ -1233,12 +1728,11 @@ test("片側が空のときは ∅ を出す", () => {
   assert.match(reason, /after: {2}∅/);
 });
 
-test("複数値は区切って並べる", () => {
+test("複数値は 1 行に 1 つずつ並べる", () => {
   const reason = reasonOf(
     run(edit("title: a\ntitle: b", "title: c\ntitle: d"))
   );
-  assert.match(reason, /before: a \| b/);
-  assert.match(reason, /after: {2}c \| d/);
+  changes(reason, "title", ["a", "b"], ["c", "d"]);
 });
 
 // 素朴な先頭切り詰めは、この repo の実データで before/after を同一に見せる。
@@ -1255,8 +1749,7 @@ test("長い URL でも差分の箇所が理由文に残る", () => {
 
 // --- 探索コスト -----------------------------------------------------------
 //
-// settings.json の `timeout: 5`(秒)を超えるとプロセスが kill され、stdout が
-// 出ない = ガードが黙って素通りする。ここが唯一の fail-open 経路なので、
+// 比べる処理が 3 秒で終わらないと打ち切られ、変わった値の出ない確認になる。
 // 空白の多い入力で二次的に膨らむ書き方に戻っていないかを見る。
 //
 // **サイズと閾値は実測で決めた**(本機 Node 24、保護キー 7 本):
@@ -1523,8 +2016,37 @@ test("diffMaps: 片側にしか無いキーも差分になる", () => {
 // (2026-08-09 に姉妹リポで実測)。ここだけは実際に spawn する。
 
 const HOOK = path.join(__dirname, "..", "pre-edit-frontmatter-immutable.cjs");
-const runCli = (payload) =>
-  spawnSync(process.execPath, [HOOK], { input: payload, encoding: "utf8" });
+// 打ち切りの時間だけを延ばした写し。時間を見ないテストが、遅い機体で時間切れに化けて赤に
+// なるのを防ぐ
+const patient = (src) => {
+  const out = src
+    .replace("CHECK_TIMEOUT_MS = 3000", "CHECK_TIMEOUT_MS = 60_000")
+    .replace("CHECK_DEADLINE_MS = 4300", "CHECK_DEADLINE_MS = 60_000");
+  assert.equal(out.match(/_MS = 60_000/g)?.length, 2);
+  return out;
+};
+const hookCopy = (name, change) => {
+  const src = fs.readFileSync(HOOK, "utf8");
+  const out = change(src);
+  assert.notEqual(out, src);
+  return place(`${name}.cjs`, out);
+};
+const runHook = (hook, payload, ...args) =>
+  spawnSync(process.execPath, [hook, ...args], {
+    input: payload,
+    encoding: "utf8",
+  });
+const runCli = (payload) => runHook(hookCopy("patient", patient), payload);
+
+test("CLI: 写しでない本物のファイルも、変更に確認を出し、無関係な入力には黙る", () => {
+  const res = runHook(HOOK, edit("order: 11", "order: 12"));
+  assert.equal(res.status, 0);
+  assert.equal(
+    JSON.parse(res.stdout).hookSpecificOutput.permissionDecision,
+    "ask"
+  );
+  assert.equal(runHook(HOOK, "{not json").stdout, "");
+});
 
 test("CLI: 保護フィールドの変更で permissionDecision を stdout に出す", () => {
   const res = runCli(
@@ -1562,6 +2084,193 @@ test("CLI: 前後に空白のある JSON でも読む", () => {
     JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason,
     /^  order:$/m
   );
+});
+
+// --- 比べ終わらないとき ------------------------------------------------------
+//
+// hook ごと止められるか落ちると、確認が出ないまま編集が通る。ここで見るのは 3 つ: 比べ終わらない
+// 入力でも 5 秒以内に終わる・比べる処理がどう落ちても確認が出る・値が壊れずに届く。機体がとても
+// 詰まったときは約束できない(hook の `CHECK_TIMEOUT_MS` の上のコメント)
+
+test("CLI: 比べ終わらない入力でも、時間切れやメモリ不足で確認が消えない", async () => {
+  const e = (old_string, new_string, extra) => ({
+    old_string,
+    new_string,
+    ...extra,
+  });
+  const consts = (host) =>
+    Array.from(
+      { length: 60_000 },
+      (_, i) => `const k${i} = "https://${host}/${i}";`
+    ).join("\n");
+  // 時間切れを見る入力は、打ち切りの 3 秒より十分に長く掛かる大きさにする(速い機体で比べ
+  // 終わると、ガードが正しくても赤になる)
+  const TIMED = /\(ETIMEDOUT\)/;
+  const ANY = /\(\w+\)/;
+  const cases = [
+    [
+      "frontmatter の切り出しが終わらない",
+      LAW_PATH,
+      `---${"\n".repeat(200_000)}order: 1\n`,
+      "Edit",
+      e("order: 1", "order: 2"),
+      TIMED,
+    ],
+    [
+      "ページの定数の数え上げが終わらない",
+      GUIDE,
+      consts("a.go.jp"),
+      "Write",
+      { content: consts("b.go.jp") },
+      TIMED,
+    ],
+    [
+      "倍々に増える",
+      LAW_PATH,
+      "---\ntitle: q\n---\n",
+      "MultiEdit",
+      { edits: Array(40).fill(e("q", "qq", { replace_all: true })) },
+      ANY,
+    ],
+    [
+      "画面が大きくなりすぎる",
+      LAW_PATH,
+      `---\n${"k".repeat(20_000)}:\n${"  url: a\n".repeat(1000)}---\n`,
+      "Edit",
+      e("url: a", "url: b", { replace_all: true }),
+      /\(ENOBUFS\)/,
+    ],
+    [
+      "比べる処理が例外で落ちる",
+      LAW_PATH,
+      `---\ntitle: ${"q".repeat(30_000)}\n---\n`,
+      "Edit",
+      e("q", "q".repeat(20_000), { replace_all: true }),
+      /\(exit 1\)/,
+    ],
+  ];
+  const cli = (hook, input) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [hook], {
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      const started = Date.now();
+      let stdout = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (c) => (stdout += c));
+      child.on("close", (status) =>
+        resolve({ status, stdout, ms: Date.now() - started })
+      );
+      child.stdin.end(JSON.stringify(input));
+    });
+  const longer = hookCopy("patient", patient);
+  await Promise.all(
+    cases.map(async ([name, file, text, tool_name, tool_input, why], i) => {
+      const file_path = place(`slow${i}/${file}`, text);
+      // 時間切れでない落ち方は、時間切れに隠れないように、打ち切りを延ばした写しで見る
+      const inTime = why === TIMED || why === ANY;
+      const res = await cli(inTime ? HOOK : longer, {
+        tool_name,
+        tool_input: { file_path, ...tool_input },
+      });
+      assert.equal(res.status, 0, name);
+      assert.match(reasonOf(res), /the check did not finish \(/, name);
+      assert.match(reasonOf(res), why, name);
+      assert.match(reasonOf(res), /Check the diff of this edit yourself/, name);
+      // settings.json の `timeout: 5`(秒)を超えると、確認を出す前に hook ごと止められる
+      if (inTime) assert.ok(res.ms < 5000, `${name}: ${res.ms}ms`);
+    })
+  );
+  assert.ok(CHECK_TIMEOUT_MS <= 3000);
+  assert.ok(CHECK_DEADLINE_MS <= 4300);
+});
+
+// メモリ不足は signal で終わる。本物のメモリ不足で落とすと、走らせるたびに macOS がクラッシュの
+// 記録を作るので、写しの子を signal で終わらせる
+test("CLI: 比べる処理が signal で落ちても、確認が消えない", () => {
+  const dying = hookCopy("dying", (src) =>
+    patient(src).replace(
+      "function evaluatePayload(",
+      'process.argv[2] === "--check" && process.kill(process.pid, "SIGTERM");\n$&'
+    )
+  );
+  const res = runHook(dying, edit("order: 11", "order: 12"));
+  assert.equal(res.status, 0);
+  assert.match(reasonOf(res), /did not finish \(SIGTERM\)/);
+});
+
+const SLOW = `---${"\n".repeat(200_000)}order: 1\n`;
+
+test("CLI: 打ち切りは、hook の起動が遅れた分だけ早める", () => {
+  // 起動から 1 秒で打ち切る写しを、1.5 秒遅らせる。残り時間が無いので、すぐ終わる比べ方でも必ず
+  // 打ち切られる。遅れを数えなければ、比べ終わって値が出る。経過した時間は見ない
+  const late = hookCopy("late", (src) =>
+    src
+      .replace("CHECK_DEADLINE_MS = 4300", "CHECK_DEADLINE_MS = 1000")
+      .replace(
+        "if (require.main === module) {",
+        "$& if (process.argv[2] !== '--check') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);"
+      )
+  );
+  const res = runHook(late, edit("order: 11", "order: 12"));
+  assert.match(reasonOf(res), /did not finish \(ETIMEDOUT\)/);
+});
+
+test("CLI: 比べる処理に渡す時間は、起動から 4.3 秒までの残りで、3 秒を超えない", () => {
+  // 時計を止め、子を起こす代わりに、渡された打ち切りの時間を出す写し
+  for (const [ms, want] of [
+    [0, "3000"],
+    [2300, "2000"],
+    [4400, "1"],
+  ]) {
+    const hook = hookCopy(`left${ms}`, (src) =>
+      src.replace(
+        '"use strict";',
+        `$&
+performance.now = () => ${ms};
+require("node:child_process").spawnSync = (_cmd, _args, { timeout }) => ({ status: 0, stdout: String(timeout), stderr: "" });`
+      )
+    );
+    assert.equal(runHook(hook, edit("order: 11", "order: 12")).stdout, want);
+  }
+});
+
+test("CLI: 比べる処理は、打ち切る親がいなくても自分で止まる", () => {
+  const quick = hookCopy("quick", (src) =>
+    src.replace("CHECK_TIMEOUT_MS = 3000", "CHECK_TIMEOUT_MS = 100")
+  );
+  const p = place(LAW_PATH, SLOW);
+  const res = spawnSync(process.execPath, [quick, "--check", "1"], {
+    input: editOf(p, "order: 1", "order: 2"),
+    timeout: 30_000,
+  });
+  assert.equal(res.error, undefined);
+  assert.equal(res.signal, "SIGKILL");
+});
+
+test("CLI: 子が自分で止まる時間は、入力を待つ hook には掛からない", async () => {
+  const quick = hookCopy("quick", (src) =>
+    src.replace("CHECK_TIMEOUT_MS = 3000", "CHECK_TIMEOUT_MS = 100")
+  );
+  const hook = spawn(process.execPath, [quick], {
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  const exited = new Promise((resolve) =>
+    hook.on("exit", (status, signal) => resolve({ status, signal }))
+  );
+  // 子は 0.6 秒で自分を止める。hook はその後に届いた入力も読む
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  hook.stdin.on("error", () => {});
+  hook.stdin.end("{}");
+  assert.deepEqual(await exited, { status: 0, signal: null });
+});
+
+test("CLI: 本文が大きくても、小さな Edit は変わった値を出し、日本語の長い値も壊れない", () => {
+  const big = place(LAW_PATH, `---\norder: 1\n---\n${"本文\n".repeat(20_000)}`);
+  changes(reasonOf(runCli(editOf(big, "1", "2"))), "order", "1", "2");
+  const [a, b] = ["教育・", "学校・"].map((s) => s.repeat(20_000));
+  const long = place(LAW_PATH, `---\ntitle: ${a}\n---\n`);
+  changes(reasonOf(runCli(editOf(long, a, b))), "title", a, b);
 });
 
 // --- 判定 JSON が切れないこと ----------------------------------------------

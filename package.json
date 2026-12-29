@@ -21,7 +21,7 @@
     "test:gate": "node scripts/__tests__/gate/assert-test-scripts.test.mjs",
     "test:content": "node scripts/assert-test-files.mjs 'scripts/__tests__/content/*.test.mjs' && node scripts/assert-test-results.mjs 110 'scripts/__tests__/content/*.test.mjs'",
     "test:workflows": "node scripts/assert-test-files.mjs 'scripts/__tests__/*.test.mjs' && node scripts/assert-test-results.mjs 200 'scripts/__tests__/*.test.mjs'",
-    "test:hooks": "node scripts/assert-test-files.mjs '.claude/hooks/__tests__/*.test.cjs' && node scripts/assert-test-results.mjs 150 '.claude/hooks/__tests__/*.test.cjs'",
+    "test:hooks": "node scripts/assert-test-files.mjs '.claude/hooks/__tests__/*.test.cjs' && node scripts/assert-test-results.mjs 183 '.claude/hooks/__tests__/*.test.cjs'",
     "test:e2e": "npx playwright test",
     "test:e2e:ui": "npx playwright test --ui",
     "vrt": "npx playwright test --config playwright.vrt.config.ts"

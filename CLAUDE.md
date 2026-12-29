@@ -65,7 +65,7 @@ npm run vrt      # ビジュアルリグレッションテスト(現 dist を撮
 
 - `.claude/hooks/` のガードが見るのは、法令(`src/content/laws/*.md`)の frontmatter の `title`・`order`・`eGovUrl`・`url`・`lastVerified`・`publishedAt`・`retrievedAt` と、法令とページ(`src/pages/**/*.astro`)にある URL・法令 ID(`edu-evidence.org` と `schema.org` の URL は、サブドメインも含めて除く。ただし、ページで定数から組み、定数の中身を決められないものは除けない)。Edit・Write では、値の変化を見つけると確認を出す(ブロックではない)。Bash では、書き換えの形のコマンドに事前の確認を出し、走った後に値の変化を知らせる(取り消しはしない)。`run_in_background` の Bash では、事後の照合が効かない
 - **確認が出なくても、値が変わっていない証拠にはならない。** 本文の取得日と、出典節・`summary` の書名は見ない。Edit・Write では、同じファイルの中で値の組み合わせだけが変わる編集(本文やページの 2 つのリンク先の入れ替え、`publishedAt` を別の解説へ移す)と、Write での新規作成を見つけない。読む書き方の目安と、見えないことがある変化の例は `pre-edit-frontmatter-immutable.cjs` の冒頭にある。Bash で取りこぼす形は `bash-frontmatter-guard.cjs` の冒頭にある
-- **確認に並んだ URL が、全部変わったとは限らない。** ページで `${定数}/…` に使う定数の名前と同じ語を、コメントなど別の形で書き足すか消すと、その定数で組む URL が、触っていないものも並ぶことがある。本物の変化が混ざることもあるので、`before` と `after` を 1 本ずつ照らす
+- **確認に並んだ値が、全部変わったとは限らない。** 法令の frontmatter のキーは、変わっていない値も含めて全部、項目の名前つきで並ぶ。URL・法令 ID は、名前を決められないもの、同じ名前で値の違うもの、名前だけが変わったもの(書名やリンクの文字を変え、別の URL も変えたとき)が、変わっていなくても並ぶ。解説を足すか消すと、後ろの項目の番号(`#N`)がずれる。ページで `${定数}/…` に使う定数の名前と同じ語を、コメントなど別の形で書き足すか消すと、その定数で組む URL が、触っていないものも並ぶことがある。本物の変化が混ざることもあるので、`before` と `after` を 1 本ずつ照らす
 - `lastVerified` を動かしてよい条件と棚卸しの手順は [`docs/freshness-audit.md`](docs/freshness-audit.md)
 
 ### 公式解説の書名(`check:sources`)

@@ -30,7 +30,9 @@
  * 比べるのは、ディスクの現物と、編集を当てた後のファイル全体(Write は content)。
  * old_string と new_string だけを比べると、`lastVerified` の日付だけ・法令 ID の末尾だけの
  * 置き換えには、キー名も ID の全体も現れないので見えない(#463)。
- * 編集後を組み立てられない・現物を読めない・frontmatter を切り出せないときは確認を出す。
+ * 編集後を組み立てられない・現物を読めない・frontmatter を切り出せない・比べ終わらないときは
+ * 確認を出す。ただし、機体がとても詰まったときと、入力がとても大きいときは、確認が出ないことが
+ * ある(CHECK_TIMEOUT_MS の上のコメント)。
  * MultiEdit は 1 件ごとの変化も見る(全部当てた後だけだと、2 つのリンク先の入れ替えが消える)。
  *
  * 読む書き方の目安(正確な条件は、下の抽出の関数とテストを見る):
@@ -40,6 +42,12 @@
  *   - 法令 ID: `322AC0000000026` の形の文字列
  *   - 定数で組む URL: バッククォートの直後の `${名前}/…` `${名前}?…` `${名前}#…`。名前は
  *     半角の英数字・`_`・`$` だけ。サイト内のパスと分かる定数は除く
+ *
+ * 確認の画面: 保護キーは、変わったキーの値を、変わっていない値も含めて全部、属する項目の名前つきで
+ * 出す。URL と法令 ID は、名前(リンクの文字・`label`・`const` の名前など)と値の組が前後で同じものを省く。
+ * 名前を決められないものと、同じ名前で値の違うものは省かない。CR・U+2028・U+2029 だけで区切った
+ * 行では、別の項目の名前が付くことがある。保護キーの値の途中にあると、値がそこで切れ、後ろだけの
+ * 変化には確認が出ない。
  *
  * 見えないことがある変化の例。ほかの書き方にもありうる:
  *   - 複数行の値の、空行・字下げ・行の区切りだけの変化(字下げが浅くなって、`# …` の行が
@@ -67,6 +75,8 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+const { Worker } = require("node:worker_threads");
 
 const PROTECTED_KEYS = [
   "title",
@@ -191,11 +201,61 @@ function templateUrls(chunk) {
   const consts = new Map();
   for (const [, name, value] of chunk.matchAll(STRING_CONST_RE))
     if (names.get(name) - uses(name) === 1) consts.set(name, value);
-  return [...chunk.matchAll(TEMPLATE_URL_RE)].flatMap(([, name, rest]) => {
+  return [...chunk.matchAll(TEMPLATE_URL_RE)].flatMap((m) => {
+    const [, name, rest] = m;
     const value = consts.get(name) ?? "";
     if (SITE_PATH_RE.test(value)) return [];
-    return [(/^https?:[^$]*$/i.test(value) ? value : `\${${name}}`) + rest];
+    const base = /^https?:[^$]*$/i.test(value) ? value : `\${${name}}`;
+    return [{ value: base + rest, index: m.index, length: m[0].length }];
   });
+}
+
+function keyValues(fm, key) {
+  // 前置きを `[ \t]*(?:-[ \t]*)?` にしてある。移植元の `\s*-?\s*` は
+  // **隣り合う 2 つの `*` が空白を分け合える**ため探索が O(N²) に落ちる。
+  // 実測(7 キー分を走査、16KB の空白):
+  //   \s*-?\s*        2,969ms
+  //   [ \t]*-?[ \t]*  2,833ms  ← \s を [ \t] に変えるだけでは直らない
+  //   [ \t]*(?:-[ \t]*)?  0.5ms
+  // `-` を伴う場合だけ 2 つ目の空白列を許すと分割の曖昧さが消えて線形になる。
+  // 実データの抽出結果は 3 変種とも一致する(#169 の時点の laws 12 + pages 20 = 32 ファイル
+  // × 保護キー 7 本 × 2 窓 = 448 比較で差分 0)。合成入力では 2 種類だけ差が出て、
+  // **どちらも `[ \t]` 版の方が正しい**:
+  //   1. **値が空のキー**。`\s` は改行を跨げるので、`\s` 版は `title:` の値として
+  //      **次の行をまるごと**拾う。空のまま次の行を編集すると before/after が変わり、
+  //      **無関係な ask が出る**(`__tests__` の「値が空のキーは拾わない」が固定している)。
+  //   2. `\s` に含まれて `[ \t]` に含まれない非改行文字(全角空白・NBSP・垂直タブ・
+  //      フォームフィード)でインデントした行。YAML から見るとキー名自体が別物
+  //      (`　title`)なので、拾う方が誤り。
+  //
+  // 詰めておく理由: 遅いと、比べる処理が CHECK_TIMEOUT_MS で打ち切られ、変わった値の
+  // 出ない確認(Bash 側では「照合していない」という警告)になる。
+  const re = new RegExp(
+    `^([ \\t]*(?:-[ \\t]*)?)(["']?)${key}\\2[ \\t]*:(.*)$`,
+    "gm"
+  );
+  const values = [];
+  for (const m of fm.matchAll(re)) {
+    const first = valueAfterColon(m[3]);
+    const rest = continuationLines(fm, m.index + m[0].length, m[1].length);
+    const v = scalarValue(
+      [...(first === null ? [] : [first]), ...rest].join("\n")
+    );
+    if (v) values.push({ value: v, index: m.index });
+  }
+  return values;
+}
+
+// http(s) の URL と、定数で組む URL。自サイトと schema.org は除く
+function urlValues(chunk) {
+  return [
+    ...[...chunk.matchAll(URL_RE)].map((m) => ({
+      value: m[0],
+      index: m.index,
+      length: m[0].length,
+    })),
+    ...templateUrls(chunk),
+  ].filter((u) => !BOILERPLATE_URL_RE.test(u.value));
 }
 
 // 保護キーは frontmatter の窓から、URL はファイルの全体から拾う。
@@ -206,46 +266,10 @@ function captureProtectedFields(fm, chunk = fm, { keys = true } = {}) {
   if (!fm && !chunk) return new Map();
   const map = new Map();
   for (const key of keys ? PROTECTED_KEYS : []) {
-    // 前置きを `[ \t]*(?:-[ \t]*)?` にしてある。移植元の `\s*-?\s*` は
-    // **隣り合う 2 つの `*` が空白を分け合える**ため探索が O(N²) に落ちる。
-    // 実測(7 キー分を走査、16KB の空白):
-    //   \s*-?\s*        2,969ms
-    //   [ \t]*-?[ \t]*  2,833ms  ← \s を [ \t] に変えるだけでは直らない
-    //   [ \t]*(?:-[ \t]*)?  0.5ms
-    // `-` を伴う場合だけ 2 つ目の空白列を許すと分割の曖昧さが消えて線形になる。
-    // 実データの抽出結果は 3 変種とも一致する(#169 の時点の laws 12 + pages 20 = 32 ファイル
-    // × 保護キー 7 本 × 2 窓 = 448 比較で差分 0)。合成入力では 2 種類だけ差が出て、
-    // **どちらも `[ \t]` 版の方が正しい**:
-    //   1. **値が空のキー**。`\s` は改行を跨げるので、`\s` 版は `title:` の値として
-    //      **次の行をまるごと**拾う。空のまま次の行を編集すると before/after が変わり、
-    //      **無関係な ask が出る**(`__tests__` の「値が空のキーは拾わない」が固定している)。
-    //   2. `\s` に含まれて `[ \t]` に含まれない非改行文字(全角空白・NBSP・垂直タブ・
-    //      フォームフィード)でインデントした行。YAML から見るとキー名自体が別物
-    //      (`　title`)なので、拾う方が誤り。
-    //
-    // 詰めておく理由: settings.json の `timeout: 5` を超えるとプロセスが kill され、
-    // stdout が出ない = ガードが黙って素通りする。ここが唯一の fail-open 経路。
-    const re = new RegExp(
-      `^([ \\t]*(?:-[ \\t]*)?)(["']?)${key}\\2[ \\t]*:(.*)$`,
-      "gm"
-    );
-    const values = [];
-    for (const m of (fm || "").matchAll(re)) {
-      const first = valueAfterColon(m[3]);
-      const rest = continuationLines(fm, m.index + m[0].length, m[1].length);
-      const v = scalarValue(
-        [...(first === null ? [] : [first]), ...rest].join("\n")
-      );
-      if (v) values.push(v);
-    }
+    const values = keyValues(fm || "", key).map((v) => v.value);
     if (values.length) map.set(key, values);
   }
-  const urls = [
-    ...((chunk || "").match(URL_RE) || []),
-    ...templateUrls(chunk || ""),
-  ]
-    .map((x) => x.trim())
-    .filter((u) => !BOILERPLATE_URL_RE.test(u));
+  const urls = urlValues(chunk || "").map((u) => u.value);
   if (urls.length) map.set("__urls__", urls.sort());
 
   const ids = (chunk || "").match(EGOV_ID_RE) || [];
@@ -266,6 +290,196 @@ function diffMaps(beforeM, afterM) {
   return diffs;
 }
 
+const KEY_LINE_RE = /^(["']?)([^\s"'#:]+)\1[ \t]*:(?:[ \t]+(.*))?$/;
+const NO_VALUE_RE = /^(?:[!&]\S*[ \t]*)?(?:#.*)?$/;
+
+// frontmatter の各行が属する項目を、字下げから求める。画面に出す名前のためだけに使い、確認を
+// 出すかどうかは、これで決めない。値のあるキーより深い行は、その値の続きとみなす。
+function fmRows(fm) {
+  const rows = [];
+  const root = { count: 0 };
+  let path = [];
+  let text = null;
+  for (const m of fm.matchAll(/^([ \t]*)(-(?=[ \t]|$)[ \t]*)?(.*)$/gm)) {
+    const [, { length: indent }, dash = "", body] = m;
+    if (!dash && (!body || body.startsWith("#"))) continue;
+    if (text && indent > text.column) {
+      rows.push({ index: m.index, path, key: text.key, inText: true });
+      continue;
+    }
+    const inside = (p) =>
+      p.column < indent || (p.column === indent && dash && !p.item);
+    while (path.length && !inside(path.at(-1))) path = path.slice(0, -1);
+    if (dash) {
+      const n = ++(path.at(-1) ?? root).count;
+      path = [...path, { column: indent, item: true, name: `#${n}` }];
+    }
+    const [, , key, value = ""] = body.match(KEY_LINE_RE) ?? [];
+    const column = indent + dash.length;
+    rows.push({ index: m.index, path, key });
+    text = null;
+    if (key && NO_VALUE_RE.test(value))
+      path = [...path, { column, name: key, count: 0 }];
+    else if (body) text = { column, key };
+  }
+  return rows;
+}
+
+function rowAt(rows, index) {
+  let [low, high] = [0, rows.length];
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (rows[mid].index <= index) low = mid + 1;
+    else high = mid;
+  }
+  return rows[low - 1];
+}
+
+// 値の属する項目の名前(`officialExplanations「解説の title」`)。リストの項目は title で呼び、
+// title が無いときと、title 自身の値には、何番目かを付ける。key を渡さなければ、行のキーも添える
+function fmNames(fm) {
+  const rows = fmRows(fm);
+  const titles = new Map();
+  for (const { value, index } of keyValues(fm, "title")) {
+    const { path, inText } = rowAt(rows, index) ?? {};
+    const item = path?.at(-1);
+    if (item?.item && !inText) titles.set(item, value);
+  }
+  return (index, key) => {
+    // コメントの中の URL は、どのキーの値でもない
+    const line = fm.slice(fm.lastIndexOf("\n", index - 1) + 1, index);
+    if (!key && /(?:^|[ \t])#/.test(line)) return { name: "" };
+    const { path = [], key: lineKey } = rowAt(rows, index) ?? {};
+    let numbered = false;
+    const names = path.map((p) => {
+      if (!p.item) return ` ${p.name}`;
+      const title = titles.get(p);
+      if (!title || key === "title") numbered = true;
+      return title && key !== "title" ? `「${title}」` : ` ${p.name}`;
+    });
+    const owner = names.join("").trim();
+    if (key) return { name: owner, numbered };
+    return { name: [owner, lineKey].filter(Boolean).join(" "), numbered };
+  };
+}
+
+// 本文とページのリンクの名前: リンクの文字、`const` の名前、同じ字下げの並びにある `label`。
+// 1 つに決められなければ空にする
+function linkName(text, index) {
+  const line = text.lastIndexOf("\n", index - 1) + 1;
+  const before = text.slice(line, index);
+  if (before.endsWith("](")) {
+    let depth = 1;
+    let i = before.length - 2;
+    while (depth && --i >= 0)
+      depth += before[i] === "]" ? 1 : before[i] === "[" ? -1 : 0;
+    return depth ? "" : before.slice(i + 1, -2);
+  }
+  const name = text
+    .slice(Math.max(0, index - 200), index)
+    .match(/\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*["'`]?$/);
+  if (name) return name[1];
+  if (!/^[ \t]*[\w$]+:[ \t]*["'`]?$/.test(before)) return "";
+  const indent = before.search(/[^ \t]/);
+  const labels = [];
+  const label = /[ \t]*label:\s*(["'`])(.*)\1,?[ \t]*$/my;
+  const read = (from, to) => {
+    const at = text.slice(from, to).search(/\S/);
+    if (at < indent) return at < 0;
+    label.lastIndex = from;
+    const m = at === indent && label.exec(text);
+    if (m) labels.push(m[2]);
+    return true;
+  };
+  for (let end = line - 1; end > 0;) {
+    const start = text.lastIndexOf("\n", end - 1) + 1;
+    if (!read(start, end)) break;
+    end = start - 1;
+  }
+  for (let start = text.indexOf("\n", index) + 1; start > 0;) {
+    const end = text.indexOf("\n", start);
+    if (!read(start, end < 0 ? text.length : end)) break;
+    start = end + 1;
+  }
+  return labels.length === 1 ? labels[0] : "";
+}
+
+// 1 つのキーの値を、名前つきで、ファイルに出てくる順に全部並べる
+function namedValues(text, key, { keys }) {
+  const found = keys ? extractFrontmatter(text) : null;
+  const fm = found ?? (keys ? text : "");
+  const start = found === null ? 0 : text.indexOf(fm);
+  const nameInFm = fmNames(fm);
+  if (key !== "__urls__" && key !== "__egovIds__")
+    return keyValues(fm, key).map(({ value, index }) => ({
+      ...nameInFm(index, key),
+      value,
+    }));
+  const nameAt = (index) => {
+    const inFm =
+      index >= start && index < start + fm.length && nameInFm(index - start);
+    return inFm?.name ? inFm : { name: linkName(text, index) };
+  };
+  const urls = urlValues(text).sort((a, b) => a.index - b.index);
+  if (key === "__urls__")
+    return urls.map(({ value, index }) => ({ ...nameAt(index), value }));
+  let u = 0;
+  return [...text.matchAll(EGOV_ID_RE)].map(({ 0: value, index }) => {
+    while (u < urls.length && urls[u].index + urls[u].length <= index) u++;
+    const inUrl = urls[u]?.index <= index;
+    return { ...nameAt(inUrl ? urls[u].index : index), value };
+  });
+}
+
+// 前後で変わったキーの値。保護キーは、変わっていない値も含めて全部出す。変わった値だけを選ぶと、
+// 値が増減したときに、どれが変わったのかを取り違える(#482)。ファイル全体の URL と法令 ID は数が
+// 多いので、名前と値の組が前後にあるものだけを省く。名前を決められないものと、同じ名前で値の
+// 違うものは省かない(省くと、別の項目の同じ値と取り違える)
+function changedValues(before, after, opts) {
+  const capture = (text) => {
+    const fm = opts.keys ? extractFrontmatter(text) : null;
+    return captureProtectedFields(fm ?? text, text, opts);
+  };
+  return diffMaps(capture(before), capture(after)).map(({ key }) => {
+    let [x, y] = [before, after].map((text) => namedValues(text, key, opts));
+    if (key === "__urls__" || key === "__egovIds__") {
+      const shared = new Set();
+      for (const list of [x, y]) {
+        const seen = new Map();
+        for (const { name, value } of list)
+          if ((seen.get(name) ?? value) !== value) shared.add(name);
+          else seen.set(name, value);
+      }
+      const id = (v) =>
+        v.name && !shared.has(v.name)
+          ? JSON.stringify([v.name, v.value])
+          : null;
+      const minus = (a, b) => {
+        const rest = new Map();
+        for (const v of b) rest.set(id(v), (rest.get(id(v)) ?? 0) + 1);
+        return a.filter((v) => {
+          const n = rest.get(id(v)) ?? 0;
+          if (id(v) === null || n === 0) return true;
+          rest.set(id(v), n - 1);
+          return false;
+        });
+      };
+      [x, y] = [minus(x, y), minus(y, x)];
+    }
+    const show = (v) => (v.name ? `[${v.name}] ${v.value}` : v.value);
+    const numbered = [...x, ...y].some((v) => v.numbered);
+    return { key, before: x.map(show), after: y.map(show), numbered };
+  });
+}
+
+// 値は省略せずに全部出す。先頭や中央で切ると、切った所だけが違う URL の before と after が
+// 同じ文字列になり、**何を確認すればよいか分からない ask** になる(= 空押しを育てる)。
+// 実データには、57 文字目まで一致する 3 本組と、中央の UUID だけが違いうる 180 文字台の URL がある。
+const valueLines = (side, values) =>
+  values.length > 1
+    ? [`    ${side}:`, ...values.map((v) => `      ${v}`)]
+    : [`    ${`${side}:`.padEnd(7)} ${values[0] ?? "∅"}`];
+
 // 値を確かめられないこと。edits を渡すと、その前後をそのまま出す
 const unverified = (note, edits = []) => ({
   key: `__unverified__${note}`,
@@ -277,10 +491,7 @@ const unverified = (note, edits = []) => ({
 function evaluatePair(before, after, { keys = true } = {}) {
   const beforeFm = extractFrontmatter(before);
   const afterFm = extractFrontmatter(after);
-  const diffs = diffMaps(
-    captureProtectedFields(beforeFm ?? before, before, { keys }),
-    captureProtectedFields(afterFm ?? after, after, { keys })
-  );
+  const diffs = changedValues(before, after, { keys });
   // 窓を切り出せないと保護キーの値を正しく読めないので、差分の有無によらず確認に回す。
   // 編集前が空(新規作成)なら、読めない値は無い
   const lostBefore = beforeFm === null && before !== "";
@@ -329,14 +540,14 @@ const toLf = (s) => String(s ?? "").replaceAll("\r\n", "\n");
 function compareTexts(texts, opts) {
   const byKey = new Map();
   for (const [i, text] of texts.slice(1).entries())
-    for (const { key, note, before, after } of evaluatePair(
+    for (const { key, note, before, after, numbered } of evaluatePair(
       texts[i],
       text,
       opts
     )) {
       if (note) continue;
       if (!byKey.has(key)) byKey.set(key, { key, steps: [] });
-      byKey.get(key).steps.push({ before, after });
+      byKey.get(key).steps.push({ before, after, numbered });
     }
   const notes = evaluatePair(texts[0], texts.at(-1), opts).filter(
     (d) => d.note
@@ -393,11 +604,6 @@ function evaluatePayload(toolName, toolInput, absPath, opts = {}) {
     : evaluateEdits(current, edits, opts);
 }
 
-// 値は省略せずに全部出す。先頭や中央で切ると、切った所だけが違う URL の before と after が
-// 同じ文字列になり、**何を確認すればよいか分からない ask** になる(= 空押しを育てる)。
-// 実データには、57 文字目まで一致する 3 本組と、中央の UUID だけが違いうる 180 文字台の URL がある。
-const fmtVal = (arr) => (arr.length ? arr.join(" | ") : "∅");
-
 // 確かめられなかった編集の前後。前後で同じ行を両端から除き、残りは省略せずに出す
 function fmtEdit(edit) {
   const [a, b] = [toLf(edit?.old_string), toLf(edit?.new_string)];
@@ -427,34 +633,6 @@ function commonEnds(a, b) {
   return { head, tail };
 }
 
-// ファイル全体を比べるので、変わっていない値まで並べると、どこが変わったか読めない。
-// (定数を展開できるかどうかが切り替わった URL は、表し方が変わるので、同じ URL でも残ることがある。)
-// 並べ替え済みの集合は差だけを出す。並び順に意味があるキーは、件数が同じなら変わった位置だけ、
-// 件数が変わるなら前後の共通部分を除いた範囲を出す(間に変わっていない値が残ることがある)。
-function changedOnly({ key, before, after }) {
-  if (key === "__urls__" || key === "__egovIds__") {
-    const minus = (a, b) => {
-      const rest = [...b];
-      return a.filter((v) => {
-        const i = rest.indexOf(v);
-        if (i >= 0) rest.splice(i, 1);
-        return i < 0;
-      });
-    };
-    return { before: minus(before, after), after: minus(after, before) };
-  }
-  if (before.length === after.length)
-    return {
-      before: before.filter((v, i) => v !== after[i]),
-      after: after.filter((v, i) => v !== before[i]),
-    };
-  const { head, tail } = commonEnds(before, after);
-  return {
-    before: before.slice(head, before.length - tail),
-    after: after.slice(head, after.length - tail),
-  };
-}
-
 function buildReason(diffs, filePath) {
   const lines = [];
   const notes = diffs.filter((d) => d.note);
@@ -473,13 +651,20 @@ function buildReason(diffs, filePath) {
     lines.push(
       `[frontmatter-immutable] Protected fields changed in ${filePath}:`
     );
+    const many = (step) => step.before.length > 1 || step.after.length > 1;
+    if (changed.some((d) => d.steps.some(many))) {
+      lines.push(
+        "  変わっていない値も並ぶことがある。before と after を 1 行ずつ照らすこと。"
+      );
+      if (changed.some((d) => d.steps.some((step) => step.numbered)))
+        lines.push("  解説を足すか消すと、後ろの項目の番号(#N)がずれる。");
+    }
   }
   for (const d of changed) {
     lines.push(`  ${LABELS[d.key] ?? d.key}:`);
-    for (const step of d.steps) {
-      const { before, after } = changedOnly({ key: d.key, ...step });
-      lines.push(`    before: ${fmtVal(before)}`);
-      lines.push(`    after:  ${fmtVal(after)}`);
+    for (const { before, after } of d.steps) {
+      lines.push(...valueLines("before", before));
+      lines.push(...valueLines("after", after));
     }
   }
   lines.push("");
@@ -496,7 +681,8 @@ function buildReason(diffs, filePath) {
   return lines.join("\n");
 }
 
-function run(inputOrRaw, _options = {}) {
+// 対象の編集なら入力とパスを、対象外か読めない入力なら null を返す
+function targetInput(inputOrRaw) {
   let input;
   try {
     input =
@@ -506,25 +692,21 @@ function run(inputOrRaw, _options = {}) {
           : {}
         : inputOrRaw || {};
   } catch {
-    return { exitCode: 0 };
+    return null;
   }
 
   const toolName = String(input?.tool_name || "");
-  if (!["Edit", "Write", "MultiEdit"].includes(toolName))
-    return { exitCode: 0 };
+  if (!["Edit", "Write", "MultiEdit"].includes(toolName)) return null;
 
   const toolInput = input?.tool_input || {};
   const filePath = String(toolInput?.file_path || "");
-  if (!filePath) return { exitCode: 0 };
+  if (!filePath) return null;
   const absPath = path.resolve(String(input?.cwd || ""), filePath);
   const kind = targetKind(absPath) ?? targetKind(realPath(absPath));
-  if (!kind) return { exitCode: 0 };
+  return kind ? { toolName, toolInput, filePath, absPath, kind } : null;
+}
 
-  const diffs = evaluatePayload(toolName, toolInput, absPath, {
-    keys: kind === "law",
-  });
-  if (!diffs.length) return { exitCode: 0 };
-
+function ask(diffs, filePath) {
   const reason = buildReason(diffs, filePath);
   const stdout = JSON.stringify({
     hookSpecificOutput: {
@@ -537,12 +719,81 @@ function run(inputOrRaw, _options = {}) {
   return { exitCode: 0, stdout, stderr: reason };
 }
 
+function run(inputOrRaw, _options = {}) {
+  const target = targetInput(inputOrRaw);
+  if (!target) return { exitCode: 0 };
+  const { toolName, toolInput, filePath, absPath, kind } = target;
+  const diffs = evaluatePayload(toolName, toolInput, absPath, {
+    keys: kind === "law",
+  });
+  return diffs.length ? ask(diffs, filePath) : { exitCode: 0 };
+}
+
+// 比べる処理は子プロセスで走らせ、終わらなければ確認を出す。hook 自身が settings.json の
+// `timeout: 5`(秒)を超えるかメモリ不足で落ちると、確認が出ないまま編集が通る。入力の作り方で
+// 遅くなる処理・大きくなる出力はいくつもあるので、1 つずつ上限を置かずに、ここでまとめて受ける。
+// 起動が遅れても 5 秒に間に合うように、打ち切りは hook の起動からも数える。
+// それでも確認が出ないことがある: 入力の JSON とパスは hook 自身が読むので、とても大きいと打ち切り
+// が効かない。Node が動き出すまでの遅れは数えられない。機体がとても詰まると(最低の優先度で動く
+// ときなど)、動き出した後のどこでも遅れ、打ち切りも時間どおりには効かない。
+const CHECK_TIMEOUT_MS = 3000;
+const CHECK_DEADLINE_MS = 4300;
+const CHECK_HEAP_MB = 512;
+const CHECK_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+const timeLeft = () => {
+  const left = Math.floor(CHECK_DEADLINE_MS - performance.now());
+  return Math.max(1, Math.min(CHECK_TIMEOUT_MS, left));
+};
+
+// 親だけが外から止められると、子を打ち切る相手がいなくなる。比べる処理の間はタイマーが動かない
+// ので、別のスレッドから止める
+function stopItself() {
+  new Worker(
+    `setTimeout(() => process.kill(process.pid, "SIGKILL"), ${CHECK_TIMEOUT_MS + 500})`,
+    { eval: true }
+  ).unref();
+}
+
+function runGuarded(raw) {
+  const target = targetInput(raw);
+  if (!target) return { exitCode: 0 };
+  const res = spawnSync(
+    process.execPath,
+    [
+      `--max-old-space-size=${CHECK_HEAP_MB}`,
+      __filename,
+      "--check",
+      String(process.pid),
+    ],
+    {
+      input: raw,
+      encoding: "utf8",
+      timeout: timeLeft(),
+      killSignal: "SIGKILL",
+      maxBuffer: CHECK_OUTPUT_BYTES,
+    }
+  );
+  if (!res.error && res.status === 0)
+    return { exitCode: 0, stdout: res.stdout, stderr: res.stderr };
+  const why = res.error?.code || res.signal || `exit ${res.status}`;
+  return ask(
+    [
+      unverified(
+        `the check did not finish (${why}); whether a protected value changed is unknown. Check the diff of this edit yourself.`
+      ),
+    ],
+    target.filePath
+  );
+}
+
 module.exports = {
   run,
   extractFrontmatter,
   captureProtectedFields,
   diffMaps,
-  changedOnly,
+  changedValues,
+  fmRows,
   PROTECTED_KEYS,
   FRONTMATTER_RE,
   URL_RE,
@@ -554,16 +805,19 @@ module.exports = {
   LAW_PATH_RE,
   PAGE_PATH_RE,
   targetKind,
+  CHECK_TIMEOUT_MS,
+  CHECK_DEADLINE_MS,
 };
 
 if (require.main === module) {
+  if (process.argv[2] === "--check") stopItself();
   let data = "";
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (c) => {
     data += c;
   });
   process.stdin.on("end", () => {
-    const out = run(data);
+    const out = process.argv[2] === "--check" ? run(data) : runGuarded(data);
     if (out.stdout) process.stdout.write(out.stdout);
     if (out.stderr)
       process.stderr.write(
